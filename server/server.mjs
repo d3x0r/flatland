@@ -20,30 +20,8 @@ import {handleRequest as socketHandleRequest} from "@d3x0r/socket-service";
 
 //const loginCode = sack.HTTPS.get( { port:8089, hostname:"d3x0r.org", path:"serviceLogin.mjs" } );
 //  eval( loginCode ); ... (sort-of)
-import {UserDbRemote} from "@d3x0r/user-database-remote";
-UserDbRemote.import = Import;      
-UserDbRemote.on( "expect", expect );
-
-export const config = {
-	loginRemote : null,
-	loginReportPort : 0,
-}
-  
-function Import(a) { return import(a)} 
-
-function initServer( loginServer ) {
-	console.log( "loginserver:", loginServer, loginServer&&loginServer.ws&&loginServer.ws.connection );
-	config.loginRemote = loginServer.ws.connection.remoteAddress;
-	config.loginRemotePort = loginServer.ws.connection.remotePort;
-	loginServer.on( "close", ()=>{
-		loginServer = null;
-		setTimeout( async ()=>{
-				loginServer = await UserDbRemote.open();
-				initServer( loginServer );
-			}, 5000 );
-	} );
-
-}
+import {UserDbRemote,enableLogin} from "@d3x0r/user-database-remote";
+//UserDbRemote.on( "expect", expect );
 
 const connections = new Map();
 
@@ -63,14 +41,14 @@ function expect( msg ) {
 classes.setEncoders( JSOX );
 classes.setDecoders( JSOX );
 
-storage.getRoot().then( r=>{
+const root = await storage.getRoot().then( r=>{
 	root = r;
 	console.log( "got root..." );
 	for( var file of root.files ) {
 		l.worlds.push( new GameWorld( file.name ) );
 	}
+	return r;
 } );
-let root = null;
 
 const l = {
 	worlds : [],
@@ -156,21 +134,8 @@ constructor( opts, cb )
 	super( serverOpts );
 
 
-	
-	const app = uExpress();
-	this.server.addHandler( app.handle );
+	enableLogin( this.server, this.server.app );
 	this.server.addHandler( socketHandleRequest );
-
-	app.get( /\/internal\//, (req,res)=>{
-		const split = req.url.split( "/" );
-		console.log( "Resolve internal request:", split );
-		switch( split[2] ) {
-		case "loginServer":
-			res.writeHead( 200, {'Content-Type': "text/javascript" } );
-			res.end( "export default "+JSON.stringify( {loginRemote:config.loginRemote, loginRemotePort:config.loginRemotePort} ) );
-			return true;
-		}
-	} );
 
 	//var serverOpts = opts || {port: Number(process.argv[2]) || process.env.PORT || 5000} ;
 
@@ -183,7 +148,7 @@ constructor( opts, cb )
 	this.on("connect", connect )
 
 	 function connect(ws) {
-console.log( "on connect:", ws );
+		console.log( "on connect:", ws );
    ws.World = null;
 	ws.world = null; // extend socket.
 	ws.noDelay = true;
@@ -400,6 +365,8 @@ function setupWorldEvents(newWorld, world) {
 }
 
 const server = new FlatlandServer();
+/*
 let  loginServer = await UserDbRemote.open( server.server.serverOpts );
 console.log( "LOGIN?", loginServer );
 initServer(loginServer );
+  */
