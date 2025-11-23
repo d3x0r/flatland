@@ -10,7 +10,8 @@ const nearPath = where.substr(0, nearIdx );
 import {sack} from "sack.vfs" ;
 
 const JSOX = sack.JSOX;
-const storage = new sack.ObjectStorage( "store.os" );
+import {ObjectStorage} from "sack.vfs/object-storage"
+const storage = new ObjectStorage( "store.os" );
 import {Protocol} from "sack.vfs/protocol";
 import path from "path";
 import {classes,World} from "../flatland_client/flatland.classes.mjs";
@@ -20,7 +21,7 @@ import {handleRequest as socketHandleRequest} from "@d3x0r/socket-service";
 
 //const loginCode = sack.HTTPS.get( { port:8089, hostname:"d3x0r.org", path:"serviceLogin.mjs" } );
 //  eval( loginCode ); ... (sort-of)
-import {UserDbRemote,enableLogin} from "@d3x0r/user-database-remote";
+import {enableLogin} from "@d3x0r/user-database-remote/enableLogin";
 //UserDbRemote.on( "expect", expect );
 
 const connections = new Map();
@@ -41,19 +42,12 @@ function expect( msg ) {
 classes.setEncoders( JSOX );
 classes.setDecoders( JSOX );
 
-const root = await storage.getRoot().then( r=>{
-	root = r;
-	console.log( "got root..." );
-	for( var file of root.files ) {
-		l.worlds.push( new GameWorld( file.name ) );
-	}
-	return r;
-} );
 
 const l = {
 	worlds : [],
 	loading : [], // loading (on load menu)
 }
+
 
 class GameWorld {
 	#playerList = [];
@@ -140,9 +134,7 @@ constructor( opts, cb )
 	//var serverOpts = opts || {port: Number(process.argv[2]) || process.env.PORT || 5000} ;
 
 	//var server = sack.WebSocket.Server( serverOpts )
-	var disk = sack.Volume();
 	console.log( "serving on " + serverOpts.port );
-	console.log( "with:", disk.dir() );
 
 
 	this.on("connect", connect )
@@ -363,6 +355,14 @@ function setupWorldEvents(newWorld, world) {
 		sendBuffer.push({ op:'destroyLine',id:line.id });
 	} );
 }
+
+const root = await storage.getRoot().then( r=>{
+	for( var file of r.files ) {
+		l.worlds.push( new GameWorld( file.name ) );
+	}
+	return r;
+} );
+
 
 const server = new FlatlandServer();
 /*
