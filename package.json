@@ -2,7 +2,7 @@
   "name": "@d3x0r/flatland",
   "version": "0.3.101",
   "description": "Flatland game (for heroku?)",
-  "engines": {
+  "engines-unused": {
     "node": "15.x"
   },
   "main": "server/server.mjs",
@@ -13,20 +13,24 @@
     "link": "npm link @d3x0r/popups jsox sack.vfs @d3x0r/srg2 @d3x0r/user-database-remote @d3x0r/socket-service @d3x0r/object-storage"
   },
   "dependencies": {
+    "@d3x0r/object-storage": "latest",
     "@d3x0r/popups": "latest",
-    "@d3x0r/srg2": "latest",
     "@d3x0r/socket-service": "latest",
-    "@d3x0r/user-database-remote": "latest",
-    "@d3x0r/object-storage":"latest",
+    "@d3x0r/srg2": "latest",
+    "@d3x0r/user-database-remote": "^1.0.3",
     "jsox": "latest",
-    "sack.vfs": "http://github.com/d3x0r/sack.vfs"
+    "sack.vfs": "github:d3x0r/sack.vfs"
   },
   "repository": {
     "type": "git",
     "url": "https://github.com/d3x0r/flatland"
   },
   "keywords": [
-    "flatland", "websocket-game", "websockets", "multiplayer", "game"
+    "flatland",
+    "websocket-game",
+    "websockets",
+    "multiplayer",
+    "game"
   ],
   "license": "MIT",
   "pack_devDependencies": {
