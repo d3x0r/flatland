@@ -42,73 +42,25 @@ const l = {
 };
 
 //import {connection,Alert,openSocket} from "/login/webSocketClient.js";
-import loginServer from "/internal/loginServer";
-const loginInterface = ( ("https://"+loginServer.loginRemote+":"+loginServer.loginRemotePort) || "https://d3x0r.org:8089" ) + "/login/webSocketClient.js";
+//import loginServer from "/internal/loginServer";
+//const loginInterface = ( ("https://"+loginServer.loginRemote+":"+loginServer.loginRemotePort) || "https://d3x0r.org:8089" ) + "/login/webSocketClient.js";
 
-let n = 0;
-let loginDone = false;
-
-async function firstConnect() {
-	return await import( loginInterface+"?"+n++ ).then( (module)=>{
-		//console.log("Thing:", module );
-		beginLogin( module.openSocket, module.connection );
-		return module;
-	} ).catch( (err)=>{
-		//console.log( "err:", err );
-		return new Promise( (res,rej)=>{
-			setTimeout( ()=>firstConnect().then( res ), 5000 );
-		} );
-	} );
-}
-// gets login interface from login server
-// blocks until a connection happens - should be a temporary thing that it blocks...
-const wsc = await firstConnect();
-
-//import {connection,Alert,openSocket} from "/login/webSocketClient.js";
+import {requestService,firstConnect} from "/node_modules/@d3x0r/user-database-remote/requestService.js"  // reverse call openSocket
+requestService( "d3x0r.org", "flatland", (token)=>{
+	return openGameSocket( token )
+})
 
 
-function beginLogin( openSocket, connection ) {
-
-	let login = openSocket().then( (socket)=>{
-		console.log( "Open socket finally happened?", socket );
-			//login = socket;
-		socket.setUiLoader();
-		connection.on( "close", (code, reason)=>{
-			if( !l.login ) {
-				console.log( "Closed login before login; refresh page" );
-				location.href=location.href;
-			} else {
-				console.log( "Let GC have this socket, auth is already done" );
-			}
-		} ) 
-		connection.loginForm = popups.makeLoginForm( (token)=>{
-			// this token == true
-			//console.log( "login completed...", token );
-				if( token )
-					connection.request( "d3x0r.org", "flatland" ).then( (token)=>{
-						;
-						//console.log( "flatland request:", token );
-						l.login = token; // this is 'connection' also.
-						// token.name, token.svc, svc.addr.port, svc.addr.addr[], svc.key
-						connection.loginForm.hide();
-						socket.close( 1000, "Thank You.");
-						openGameSocket( token.name, token.svc.key );
-					} );
-			}
-			, {wsLoginClient:connection ,
-				useForm: (location.protocol+"//"+loginServer.loginRemote+":"+loginServer.loginRemotePort) + "/login/loginForm.html",
-				parent: app
-			} );
-
-		connection.loginForm.show();
-		return socket;
-	} );
-
-}
-
-function openGameSocket( uid, key ) {
+function openGameSocket( token ) {
+	l.login = token;
+	debugger;
+	const uid = token.name;
+	const key = token.svc.key[0];
 	// this COULD use workerInterface to create the socket instead...
-	var ws = new WebSocket((location.protocol==="http:"?"ws://":"wss://")+location.host+"/", "Flatland");
+
+	const ws = new WebSocket((location.protocol==="http:"?"ws://":"wss://")+location.host+"/"+token.svc.key[0], "ChainReaction");
+
+	//var ws = new WebSocket((location.protocol==="http:"?"ws://":"wss://")+location.host+"/", "Flatland");
 	const oldSend = ws.send.bind( ws);
 	ws.send = function(Msg) {
 		if( "object" === typeof Msg ) Msg= JSOX.stringify( Msg );
@@ -132,7 +84,7 @@ function openGameSocket( uid, key ) {
 	};
 	ws.onclose = function() { 
 		l.ws = null;
-		setTimeout( ()=>openGameSocket( uid, key ), 5000 ); // 5 second delay.
+		setTimeout( ()=>openGameSocket( token ), 5000 ); // 5 second delay.
 		if( l.editor ) {
 			l.editor.remove();
 			l.editor = null;
@@ -171,8 +123,8 @@ function selectWorld( worldList ){
 		row.appendChild( name );
 
 		const delWorld = popups.makeButton( row, "X", ((world)=>()=>{
-			row.remove();
-				openGameSocket( );
+			//row.remove();
+			//openGameSocket( l.login );
 			//selector.deleteItem( row );
 			l.ws.send( JSOX.stringify( {op:'deleteWorld', world:world, user:localStorage.getItem( "userId" ) || "AllowMe" } ) );
 			//selector.hide();
@@ -1115,7 +1067,7 @@ function processImage( image, r,g,b ) {
 	var myImageData = gameCtx.getImageData(0, 0, image.width, image.height);
 	var outImageData = gameCtx.createImageData(image.width, image.height);
 	var numBytes = myImageData.data.length;
-	for( n = 0; n < numBytes; n+=4 ) {
+	for( let n = 0; n < numBytes; n+=4 ) {
 		outImageData.data[n+0] = 255-myImageData.data[n+0];
 		outImageData.data[n+1] = 255-myImageData.data[n+1];
 		outImageData.data[n+2] = 255-myImageData.data[n+2];

@@ -10,19 +10,20 @@ const nearPath = where.substr(0, nearIdx );
 import {sack} from "sack.vfs" ;
 
 const JSOX = sack.JSOX;
-const storage = new sack.ObjectStorage( "store.os" );
+import {ObjectStorage} from "sack.vfs/object-storage"
+const storage = new ObjectStorage( "store.os" );
 import {Protocol} from "sack.vfs/protocol";
 import path from "path";
 import {classes,World} from "../flatland_client/flatland.classes.mjs";
 import {uExpress} from "sack.vfs/uexpress" ;
 
-import {handleRequest as socketHandleRequest} from "@d3x0r/socket-service";
+//import {handleRequest as socketHandleRequest} from "@d3x0r/socket-service";
 
 //const loginCode = sack.HTTPS.get( { port:8089, hostname:"d3x0r.org", path:"serviceLogin.mjs" } );
 //  eval( loginCode ); ... (sort-of)
-import {UserDbRemote} from "@d3x0r/user-database-remote";
-UserDbRemote.import = Import;      
-UserDbRemote.on( "expect", expect );
+//import {UserDbRemote} from "@d3x0r/user-database-remote";
+//UserDbRemote.import = Import;      
+//UserDbRemote.on( "expect", expect );
 
 export const config = {
 	loginRemote : null,
@@ -31,7 +32,7 @@ export const config = {
   
 function Import(a) { return import(a)} 
 
-function initServer( loginServer ) {
+function flatland_initServer( loginServer ) {
 	console.log( "loginserver:", loginServer, loginServer&&loginServer.ws&&loginServer.ws.connection );
 	config.loginRemote = loginServer.ws.connection.remoteAddress;
 	config.loginRemotePort = loginServer.ws.connection.remotePort;
@@ -157,10 +158,10 @@ constructor( opts, cb )
 
 
 	
-	const app = uExpress();
-	this.server.addHandler( app.handle );
-	this.server.addHandler( socketHandleRequest );
-
+//	const app = uExpress();
+//	this.server.addHandler( app.handle );
+//	this.server.addHandler( socketHandleRequest );
+/*
 	app.get( /\/internal\//, (req,res)=>{
 		const split = req.url.split( "/" );
 		console.log( "Resolve internal request:", split );
@@ -171,7 +172,7 @@ constructor( opts, cb )
 			return true;
 		}
 	} );
-
+*/
 	//var serverOpts = opts || {port: Number(process.argv[2]) || process.env.PORT || 5000} ;
 
 	//var server = sack.WebSocket.Server( serverOpts )
@@ -400,6 +401,5 @@ function setupWorldEvents(newWorld, world) {
 }
 
 const server = new FlatlandServer();
-let  loginServer = await UserDbRemote.open( server.server.serverOpts );
-console.log( "LOGIN?", loginServer );
-initServer(loginServer );
+import {enableLogin} from "@d3x0r/user-database-remote/enableLogin.mjs";
+enableLogin( server.server, server.server.app, expect );

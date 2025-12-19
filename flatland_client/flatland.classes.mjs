@@ -325,6 +325,32 @@ class Vector {
 		this.z = a.x*b.y - a.y*b.x;
 		return this;
 	}
+	/**
+	 * cross product resulting with Euler Axis(Rotation Vector)
+	 * 
+	 * @param {*} a vector component on left side of cross
+	 * @param {*} b vector component on right side of cross
+	 * @returns 
+	 */
+	crosseuler(a,b) {
+		this.x = a.y*b.z - a.z*b.y;
+		this.y = a.z*b.x - a.x*b.z;
+		this.z = a.x*b.y - a.y*b.x;
+		const al = a.length;
+		const bl = b.length;
+		const cl = al*bl;
+		if( cl ) {
+			this.x /= cl;
+			this.y /= cl;
+			this.z /= cl;
+			const l = this.length;
+			const a  = Math.asin( l );
+			this.x *= a;
+			this.y *= a;
+			this.z *= a;
+		}
+		return this;
+	}
 	get length() {
 		return Math.sqrt( this.x*this.x + this.y*this.y + this.z*this.z );
 	}
@@ -653,7 +679,7 @@ class WallSet extends Pool {
 class WallMsg {
 	end = null;
 	end_at_end =false;
-	wall = localParseState.world.getWall();
+	wall = localParseState.world.getWall(); // array order isn't the same after encoding...
 	start = null;
 	start_at_end = false;
 }
@@ -878,7 +904,7 @@ class Wall extends PoolMember{
 					Log1( "We're confused about linkings... %d", __LINE__ );
 				else
 				{
-					const into = start.into.start;//GetSetMember( WALL, &world.walls, split );
+					const into = start.into.start;//GetSetMember( WALL, &'world'.walls, split );
 					if( into && into.into )
 						into.gap();
 				}
@@ -1024,6 +1050,8 @@ class Wall extends PoolMember{
 		};
 		
 		const pWall = this;
+		//console.log( "update mating walls to : ", "lock:", bLockSlope, "bErrorOK",bErrorOK,"wall:", JSOX.stringify( pWall, null, '\t' ), walls );
+		
 		function UpdateResult(r) {				 
 			if( !r ) console.log( "Failing update at : updateResult updateMatin" ); 
 			//console.log( "posting update for wall...", wall );
@@ -1049,7 +1077,7 @@ class Wall extends PoolMember{
 			return true; // this is okay - we're just looping backwards.
 	
 		this.#flags.bUpdating = true;
-		_debug_mating_update && console.log( "updateMating(1)", this.line.id, this.line );
+		_debug_mating_update && console.log( "updateMating(1)", this.id, this.line.id, this.line );
 		//Log( "updateMating("STRSYM(__LINE__)")" );
 	
 		if( this.countWalls( ) < 4 )
@@ -1074,6 +1102,7 @@ class Wall extends PoolMember{
 			//Readjust:   
 				pStart = wall.start;
 				pEnd = wall.end;
+				//console.log( "(1)start, end : ", pStart.id, pEnd.id );
 				plsStart = pStart.line;
 				plsEnd = pEnd.line;
 				_debug_mating_update && console.log( "walls start:", plsStart.id, plsStart, plsEnd.id, plsEnd )
@@ -1154,7 +1183,7 @@ class Wall extends PoolMember{
 						// compute original end of this line
 						ptOther.set(  wall.start.from );
 						// if original end != new end 
-						_debug_mating_update && console.log( "HERE:", plsStart, ptOther, ptStart )
+						_debug_mating_update && console.log( "HERE:", plsStart.id, plsStart, ptOther, ptStart )
 						if( !Near( ptOther, ptStart ) )
 						{
 							ptOther.set(  pWall.start.to );
@@ -1164,13 +1193,10 @@ class Wall extends PoolMember{
 							ptOther2.add( ptOther, ptStart ).scale( 0.5 );
 
 							plsStart.r.o.set( ptOther2 )
-							//SetPoint( plsStart.r.o, ptOther );
 							ptOther.sub( ptOther, ptStart )
 
 							plsStart.r.n.set( ptOther );
 
-
-							//DrawLineSeg( plsStart, Color( 0, 0, 255 ) );
 							walls.push( pStart );
 							if( pStart.into )
 							{
@@ -1350,6 +1376,7 @@ class Wall extends PoolMember{
 			// sector - prevents intersection of adjoining
 			pStart = pWall.start;
 			pEnd =  pWall.end ;
+			//console.log( "(1)start, end : ", pStart.id, pEnd.id );
 			plsStart = pStart.line;
 			plsEnd = pEnd.line;
 			{
@@ -1578,6 +1605,11 @@ class Wall extends PoolMember{
 			break;
 		} 
 		return undefined;
+	}
+
+	static toJSOX(stringifier) {
+		//console.log( "wasn't a static interface:", this );
+		return this.toJSOX(stringifier);
 	}
 
 	toJSOX(stringifier) {
