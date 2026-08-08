@@ -20,6 +20,7 @@ const localStorage = window.localStorage || { getItem(a){ return undefined;} };
 
 const l = {
 	world : null,
+	worldName : null, // name of the world open in the editor (World itself has none)
 	canvas : null,
 	scale : 0.05, 
 	ws : null, // active connection to server.
@@ -47,6 +48,7 @@ const l = {
 
 import {requestService,firstConnect} from "/node_modules/@d3x0r/user-database-remote/requestService.js"  // reverse call openSocket
 requestService( "d3x0r.org", "flatland", (token)=>{
+	console.log( "token:", token );
 	return openGameSocket( token )
 })
 
@@ -58,7 +60,7 @@ function openGameSocket( token ) {
 	const key = token.svc.key[0];
 	// this COULD use workerInterface to create the socket instead...
 
-	const ws = new WebSocket((location.protocol==="http:"?"ws://":"wss://")+location.host+"/"+token.svc.key[0], "ChainReaction");
+	const ws = new WebSocket((location.protocol==="http:"?"ws://":"wss://")+location.host+"/"+token.svc.key[0], "Flatland");
 
 	//var ws = new WebSocket((location.protocol==="http:"?"ws://":"wss://")+location.host+"/", "Flatland");
 	const oldSend = ws.send.bind( ws);
@@ -89,8 +91,9 @@ function openGameSocket( token ) {
 			l.editor.remove();
 			l.editor = null;
 			l.canvas = null;
+			l.worldName = null;
 		}
-		// websocket is closed. 
+		// websocket is closed.
 	};
 	l.storage = new ObjectStorage( ws );
 }
@@ -134,6 +137,8 @@ function selectWorld( worldList ){
 
 
 		const open = popups.makeButton( row, "Open", ((world)=>()=>{
+			// the revived World carries no name, so remember which one this is
+			l.worldName = world.name;
 			l.ws.send( JSOX.stringify( {op:'world', world:world } ) );
 			selector.hide();
 		})(world) );
@@ -1009,7 +1014,20 @@ function processMessage( msg ) {
 		console.log( "SETUP" );
 		l.editor = setupWorld( msg.world );
 	} else if( msg.op === "deleteWorld" ) {
-		selector.delWorld( msg.world );
+		if( selector ) selector.delWorld( msg.world );
+		// if it is the one open in the editor, it is gone out from under us
+		if( l.worldName && l.worldName === msg.world.name ) {
+			if( l.editor ) {
+				l.editor.remove();
+				l.editor = null;
+				l.canvas = null;
+			}
+			l.world = null;
+			l.worldName = null;
+			popups.simpleNotice( "World deleted"
+			                   , "'" + msg.world.name + "' was deleted."
+			                   , ()=>{ if( selector ) selector.show(); } );
+		}
 	} else if( msg.op === "newWorld" ) {
 		console.log( "add World Live" );
 		l.editor = selector.addWorld( msg.world );

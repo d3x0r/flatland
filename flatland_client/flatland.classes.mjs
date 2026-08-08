@@ -77,6 +77,26 @@ class Pool {
 			return r;
 		}
 	}
+	// Get the member with this id, creating one at that id if it isn't here yet.
+	// Revival needs this: allocating in encounter order and moving afterwards makes
+	// `set id` call move(), which nulls the old slot and leaves a hole in the pool.
+	getById( id, opts ) {
+		let r = this.#used[id];
+		if( !r ) {
+			const fr = this.#free.findIndex( member=>member.id === id );
+			if( fr >= 0 ) {
+				r = this.#free[fr];
+				this.#free.splice( fr, 1 );
+			} else {
+				r = new this.#class( this, null );
+				r.id = id; // fresh member, so this takes without a move()
+			}
+			this.#used[id] = r;
+			this.parent.on( "create", r );
+		}
+		if( opts ) r.set( opts );
+		return r;
+	}
 	// for each empty spot, move a used entry.
 	pack() {
 		let lastUsed;
@@ -484,12 +504,8 @@ class LineSet extends Pool {
 	}
 
 }
+// see WallMsg -- fields collect here, the line is chosen at the end of the message
 class LineMsg {
-	line = localParseState.world.getLine( );
-		
-	r = null;
-	f = 0;
-	t = 0;
 }
 
 class Line extends PoolMember{
@@ -516,31 +532,35 @@ class Line extends PoolMember{
 		return this.#flags.dirty;
 	}
 
-	toJSOX() {
+	// must stringify through the stringifier it is handed -- the global JSOX.stringify
+	// builds a separate one, whose reference paths would be rooted at this mirror
+	// instead of at the document.
+	static toJSOX( stringifier ) {
 		if( !this.r.n.x&& !this.r.n.y &&!this.r.n.z ) {
 			console.trace( "Line being sent with a normal that is 0 long...", this );
-			debugger;
 		}
-		return JSOX.stringify( {id:this.id,r:this.r, t:this.to,f:this.from});
+		return stringifier.stringify( {id:this.id,r:this.r, t:this.to,f:this.from});
 	}
 	static fromJSOX( field,val ) {
 		try {
-			if( !field ) return this.line;
-			_debug_revive && console.log( "revive line f ield:", field );
-			switch( field ) {
-			case "from":
-				this.line.from = val;
-				break;
-			case "id":
-				this.line.id = val;
-				break;
-			case "r":
-				return this.line.r = val;
-				break;
-			case "to":
-				this.line.to = val;
-				break;
-			} 
+			// collect onto the message; the line it describes is picked at the end,
+			// since 'id' does not necessarily arrive first
+			if( field ) {
+				_debug_revive && console.log( "revive line field:", field );
+				this[field] = val; // assign here; a returned falsy value would be dropped
+				return undefined;
+			}
+
+			const line = ( this.id === undefined )
+			           ? localParseState.world.getLine()          // no id sent; allocate
+			           : localParseState.world.lineSet.getById( this.id );
+			if( this.r !== undefined && this.r !== null ) line.r = this.r;
+			// short names are what toJSOX emits; long ones appear in older payloads
+			if( this.f    !== undefined ) line.from = this.f;
+			if( this.t    !== undefined ) line.to   = this.t;
+			if( this.from !== undefined ) line.from = this.from;
+			if( this.to   !== undefined ) line.to   = this.to;
+			return line;
 		}catch(err) {
 			console.log( "Line failure:", err );
 		}
@@ -676,10 +696,11 @@ class WallSet extends Pool {
 	}
 }
 
+// Fields collect here; the wall they belong to is chosen in Wall.fromJSOX once the
+// whole message is in hand, since 'id' does not necessarily arrive first.
 class WallMsg {
 	end = null;
 	end_at_end =false;
-	wall = localParseState.world.getWall(); // array order isn't the same after encoding...
 	start = null;
 	start_at_end = false;
 }
@@ -1560,51 +1581,30 @@ class Wall extends PoolMember{
 	}
 
 	static fromJSOX( field,val ) {
-		// this is the object being parsed - it would have been a 'new Wall()'
-		if( !field ) return this.wall;
-		_debug_revive && console.log( "revive wall field:", field, val );
-		switch( field ) {
-		case "end":
-			if( "undefined" === typeof val ) {
-					console.log( "end wall is passed undefined. ");
-					debugger;
-			}
-			_debug_revive && console.log( "WALL END SET TO :", val );
-			this.end = val;
-			if( val instanceof WallMsg )
-				this.wall.end = val.wall;
-			else
-				this.wall.end = val;
-			break;
-		case "end_at_end":
-			this.end_at_end = val;
-			break;
-		case "id":
-			this.wall.id = val;
-			break;
-		case "line":
-			this.line = val;
-			if( val instanceof LineMsg )
-				this.wall.line = val.line;
-			else
-				this.wall.line = val;
-			break;
-		case "into":
-			this.into = val;
-			this.wall.into = val && val;
-			break;
-		case "start":
-			this.start = val;
-			if( val instanceof WallMsg )
-			this.wall.start = val.wall;
-			else
-			this.wall.start = val;
-			break;
-		case "start_at_end":
-			this.wall.start_at_end = val;
-			break;
-		} 
-		return undefined;
+		// `this` is the WallMsg being filled. Collect first: the fields arrive in the
+		// encoder's order, so the wall this message describes can only be identified
+		// once 'id' has been seen along with everything else.
+		if( field ) {
+			_debug_revive && console.log( "revive wall field:", field, val );
+			this[field] = val; // assign here; a returned falsy value would be dropped
+			return undefined;
+		}
+
+		const wall = ( this.id === undefined )
+		           ? localParseState.world.getWall()             // no id sent; allocate
+		           : localParseState.world.wallSet.getById( this.id );
+
+		// a nested message may not have been finalized yet; take its subject if so
+		const of = v => ( v instanceof WallMsg ) ? v.wall
+		              : ( v instanceof LineMsg ) ? v.line : v;
+
+		if( this.end          !== undefined ) wall.end          = of( this.end );
+		if( this.start        !== undefined ) wall.start        = of( this.start );
+		if( this.line         !== undefined ) wall.line         = of( this.line );
+		if( this.into         !== undefined ) wall.into         = this.into;
+		if( this.end_at_end   !== undefined ) wall.end_at_end   = this.end_at_end;
+		if( this.start_at_end !== undefined ) wall.start_at_end = this.start_at_end;
+		return wall;
 	}
 
 	static toJSOX(stringifier) {
@@ -1633,8 +1633,8 @@ class SectorSet extends Pool {
 	}
 }
 
+// see WallMsg -- fields collect here, the sector is chosen at the end of the message
 class SectorMsg {
-	sector = localParseState.world.getSector();
 }
 
 
@@ -1704,9 +1704,10 @@ class Sector extends PoolMember{
 			test = test.next(fromEnd);
 		}while( test !== start );
 	}
-	toJSOX() {
+	static toJSOX() {
 		// right now only the ogrigin changes
-		// but we don't want to send everything chagnes all the time?		
+		// but we don't want to send everything chagnes all the time?
+		// this should be .call(this)ed with this...
 		return JSOX.stringify( {id:this.id
 			, r:this.r
 			, t:this.texture&&this.texture.id
@@ -1892,40 +1893,44 @@ class Sector extends PoolMember{
 	}
 
 	
-
+	// `this` is a SectorMsg, with a new Sector in it.
 	static fromJSOX( field,val ) {
 		try {
-		if( !field ) {
-			this.sector.dirty = true;
-			return this.sector;
-		} else {
-			if( field === "id" ) { this.sector.id = val; return undefined; }
-			if( field === "name" ) { this.sector.name = val; return undefined; }
-			if( field === 'r' ) return this.sector.r = val; // have to replace this.
-			if( field === "texture" ) { this.sector.texture = val; return undefined; }
-			if( field === "wall" ) { this.sector.wall = val; return undefined; }
-			//if( field === "flags" ) { return this.sector.flags; }
-			
-			console.log( "GET:", field );
-			return val;
+
+		// Collect onto the message first. Fields arrive in the encoder's order, so
+		// `id` is not necessarily first; the sector it belongs to can only be picked
+		// once everything is in hand.
+		if( field ) {
+			this[field] = val; // assign here; a returned falsy value would be dropped
+			return undefined;
 		}
+
+		const sector = ( this.id === undefined )
+		             ? localParseState.world.getSector()          // no id sent; allocate
+		             : localParseState.world.sectorSet.getById( this.id );
+		if( this.name    !== undefined ) sector.name    = this.name;
+		if( this.r       !== undefined ) sector.r       = this.r;
+		if( this.texture !== undefined ) sector.texture = this.texture;
+		if( this.wall    !== undefined ) sector.wall    = this.wall;
+		sector.dirty = true;
+		return sector;
 		}catch(err) {
 			console.log( "Failure in sector reviver:", err );
 		}
 	}
 
+	static toJSOX(stringifier) {
+		const keys = Object.keys( this );
+		keys.push( "id" );
+		const mirror = {};
+		for( let key of keys ) mirror[key] = this[key];
+		console.log( "Stringify wall mirror:", mirror );
+	console.log( "Sector result will wrap this with a ~S?" );
+		return stringifier.stringify( mirror );
+	}
+
+
 }
-
-//--------------------------------------------
-
-/*
-typedef struct body_tag {
-   // list of methods which are called when body is stepped in time.
-	PLIST peripheral_tick;
-	PTRANSFORM motion; // my current inertial frame;
-   INDEX iSector; // sector in world which is me.
-} FLATLANDER_BODY, *PFLATLANDER_BODY;
-*/
 
 //--------------------------------------------
 
@@ -1963,51 +1968,10 @@ setEnum();
 class UndoRecord
 {
 	type = 0; // from enum
-
 	data = null;  // depends on type
-/*        
-	union {
-		struct {
-			char byte;
-		} nothing;
-		struct {
-			INDEX pWall;
-			FLATLAND_MYLINESEG original;
-		} end_start;
-		struct {
-			let nwalls;
-			INDEX *walls;
-			FLATLAND_MYLINESEG *lines;
-		} wallset;
-		struct {
-			let nsectors;
-			INDEX *sectors;
-			let origin;
-			let bCompleted;
-			let endorigin;
-		} sectorset;
-	} data;
-*/        
 	next = null;
 }
 
-/*
-struct flagset
-{
-		uint32_t num;
-		uint32_t *flags;
-};
-
-struct all_flagset
-{
-	struct flagset lines;
-	struct flagset walls;
-	struct flagset sectors;
-	struct flagset names;
-	struct flagset textures;
-	FLAGSET( deleteset, 5 ); // count of sets to delete entirely.
-};
-*/
 
 class World {
 	#lines = new LineSet( this );
@@ -2232,9 +2196,9 @@ const classes = {
 	},
 	setEncoders(jsox) {
 		jsox.toJSOX( "~Wr", World, World.toJSOX );
-		jsox.toJSOX( "~S", Sector/*, sectorToJSOX*/ );
+		jsox.toJSOX( "~S", Sector, Sector.toJSOX );
 		jsox.toJSOX( "~Wl", Wall, Wall.toJSOX );
-		jsox.toJSOX( "~L", Line );
+		jsox.toJSOX( "~L", Line, Line.toJSOX );
 		jsox.toJSOX( "~N", Name );
 		jsox.toJSOX( "~T", Texture );
 		jsox.toJSOX( "v3", Vector );
