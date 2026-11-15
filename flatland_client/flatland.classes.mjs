@@ -195,8 +195,8 @@ class NameSet extends Pool {
 
 }
 
+// see WallMsg -- fields collect here, the name is chosen at the end of the message
 class NameMsg{
-	name = localParseState.world.getName();
 }
 
 
@@ -208,7 +208,8 @@ class Name extends PoolMember {
 	// craete/allocate
 	constructor(set, opts) {
 		super( set );
-		this.name = opts.name || ("Name " + Name.#autoid++);
+		// opts is absent when the pool allocates a member to revive into
+		this.name = ( opts && opts.name ) || ("Name " + Name.#autoid++);
 	}
 
 	set(opts) {
@@ -217,20 +218,18 @@ class Name extends PoolMember {
 	}
 
 	static fromJSOX( field,val ) {
-		if( !field ) return this.name;
-		_debug_revive && console.log( "revive name field:", field );
-		switch( field ) {
-		case "flags":
-			// as an object, need to use this instance...
-			return this.name.flags;
-		case "id":
-			_debug_revive && console.log("OVERRIDE ID?", val, this.name.id );
-			this.name.id = val;
+		if( field ) {
+			_debug_revive && console.log( "revive name field:", field );
+			this[field] = val; // assign here; a returned falsy value would be dropped
 			return undefined;
-		case "name":
-			this.name.name = val;
-			return undefined;
-		} 
+		}
+		const name = ( this.id === undefined )
+		           ? localParseState.world.getName()             // no id sent; allocate
+		           : localParseState.world.nameSet.getById( this.id );
+		if( this.name  !== undefined && this.name !== null ) name.name = this.name;
+		if( this.flags !== undefined && this.flags !== null )
+			Object.assign( name.flags, this.flags );
+		return name;
 	}
 }
 
@@ -242,10 +241,8 @@ class TextureSet extends Pool {
 	}
 }
 
+// see WallMsg -- fields collect here, the texture is chosen at the end of the message
 class TextureMsg {
-	texture = localParseState.world.getTexture();
-	name = null;
-	flags = null;
 }
 
 class Texture extends PoolMember{
@@ -269,17 +266,19 @@ class Texture extends PoolMember{
 	}
 
 	static fromJSOX( field,val ) {
-		if( !field ) return this.texture.set( this );
-		_debug_revive && console.log( "revive texture ield:", field );
-		switch( field ) {
-		case "flags":
-			return this.texture.flags;
-		case "name":
-			this.texture.name = val;
-			return val;
-		default:
+		if( field ) {
+			_debug_revive && console.log( "revive texture field:", field );
+			this[field] = val; // assign here; a returned falsy value would be dropped
 			return undefined;
-		} 
+		}
+		const texture = ( this.id === undefined )
+		              ? localParseState.world.getTexture()       // no id sent; allocate
+		              : localParseState.world.textureSet.getById( this.id );
+		if( this.name  !== undefined ) texture.name  = this.name;
+		if( this.color !== undefined ) texture.color = this.color; // used to be dropped
+		if( this.flags !== undefined && this.flags !== null )
+			Object.assign( texture.flags, this.flags );
+		return texture;
 	}
 
 };
