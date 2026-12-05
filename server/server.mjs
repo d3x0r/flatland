@@ -6,11 +6,17 @@ const nearIdx = where.lastIndexOf( "/" );
 const nearPath = where.substring(0, nearIdx );
 console.log( "I think this works for a windows path:...", import.meta.url, nearPath, where );
 
+import {encodeWorld,decodeWorld,readWorldData} from './world-codec.mjs';
+import {idleSave} from './idle-save.mjs';
+import {editInteriorWall,editInteriorHandle,editSectorHeights,editPlanarGeometry} from './interior-edits.mjs';
+import {ObjectWorldStore} from './object-world-store.mjs';
+import {gridSpacing,gridDragDelta} from '../flatland_client/grid.mjs';
 import {sack} from "sack.vfs";
 
 const JSOX = sack.JSOX;
 import {ObjectStorage} from "sack.vfs/object-storage"
 const storage = new ObjectStorage( "store.os" );
+const objectWorlds = new ObjectWorldStore(new ObjectStorage('objects.os'));
 import {Protocol} from "sack.vfs/protocol";
 import {classes,World} from "../flatland_client/flatland.classes.mjs";
 
@@ -58,6 +64,9 @@ class GameWorld {
 	#playerList = [];
 	#world      = null;
 	#deleted    = false;
+	#saver = null;
+	#objectSaver = null;
+	#objectKey = null;
 	name        = null;
 	// id of whoever created it; null for worlds already on disk, which predate
 	// this being recorded, so they are treated as unowned.
@@ -69,35 +78,58 @@ class GameWorld {
 	get deleted() { return this.#deleted; }
 	// Once deleted nothing may load or write this world again -- in particular the
 	// catch below would otherwise happily recreate the file it just lost.
-	markDeleted() { this.#deleted = true; this.#world = null; }
+	markDeleted() {
+		this.#deleted = true; this.#world = null;
+		return Promise.all([this.#saver?.cancel(),this.#objectSaver?.cancel()]);
+	}
+	attachSaving(world,file) {
+		this.#objectKey=file.id;
+		objectWorlds.trackWorld(file.id,world);
+		this.#saver = idleSave(async()=>{
+			if(this.#deleted) return;
+			const id=await file.write(encodeWorld(world));
+			if(!id) throw new Error('Storage did not confirm the write');
+		}, {onError:error=>console.error('Saving world failed; will retry:',this.name,error)});
+		this.#objectSaver = idleSave(async()=>{
+			if(!this.#deleted) await objectWorlds.saveWorld(file.id,this.name,world);
+		}, {onError:error=>console.error('Saving geometry objects failed; will retry:',this.name,error)});
+		const changed=()=>{this.#saver.changed();this.#objectSaver.changed();};
+		world.on('update',changed);
+		world.on('topology',changed);
+		world.on('create',changed); world.on('destroy',changed);
+		for(const pool of [world.lineSet,world.wallSet,world.sectorSet,world.nameSet,world.textureSet]) pool.on('update',changed);
+		// Seed or reconcile the parallel database when this world is opened.
+		this.#objectSaver.changed();
+	}
+	flushSave() { return Promise.all([this.#saver?.flush(),this.#objectSaver?.flush()]); }
+	async bots(message) {
+		await this.world;
+		await this.#objectSaver.flush();
+		if(this.#deleted)throw new Error('World was deleted');
+		return message.op==='saveBots'
+			? objectWorlds.saveBots(this.#objectKey,message.revision,message.data)
+			: objectWorlds.loadBots(this.#objectKey);
+	}
 	set world( w ) { this.#world = Promise.resolve( w ) };
 	get world() {
 		if( this.#deleted )
 			return Promise.reject( new Error( "World was deleted: " + this.name ) );
 		if( !this.#world ) {
 			this.#world = root.open( this.name )
-			     .then( file => { return file.read().then( data => {
-				            const w = ( data && JSOX.parse( data ) ) || new World();
-				            if( !w.sectors.length ) {
+			     .then( file => { return readWorldData(file).then( async data => {
+				            if(this.#deleted) throw new Error('World was deleted: '+this.name);
+				            // Decode raw bytes with the client's cyclic-graph decoder.
+				            const w = data ? decodeWorld(data) : new World();
+				            if( !data ) {
 					            w.createSquareSector( 0, 0 );
-					            file.write( JSOX.stringify( w ) );
+					            await file.write( encodeWorld(w) );
 				            }
+				            this.attachSaving(w,file);
 				            setupWorldEvents( this, w );
 				            console.log( "Parsed:", w, data );
 				            return w;
 			            } ) } )
-			     .catch( ( err ) => {
-				     console.log( "Failed to load world '" + this.name
-				                + "'; replacing with a new one:", err );
-				     const w = new World();
-				     w.createSquareSector( 0, 0 );
-				     setupWorldEvents( this, w );
-				     return root.open( this.name ).then( file => {
-					     console.log( "writing initial file:", file, w );
-
-					     return file.write( JSOX.stringify( w ) ).then( () => w );
-				     } );
-			     } );
+			     .catch(error=>{ this.#world=null; throw error; });
 		}
 		console.log( "world should be some sort of promise", this.#world )
 		return this.#world;
@@ -167,6 +199,7 @@ class FlatlandServer extends Protocol {
 			// console.log( "Connect:", ws );
 
 			ws.onmessage = function( msg_ ) {
+				if(stopping) return;
 				state.lastMessage = Date.now();
 				try {
 					const msg
@@ -203,7 +236,7 @@ class FlatlandServer extends Protocol {
 						}
 
 						// stop any further load or write through this world first
-						doomed.markDeleted();
+						const stoppedSaving = doomed.markDeleted();
 						l.worlds.splice( oldIdx, 1 );
 
 						const notice = JSOX.stringify( {
@@ -213,7 +246,7 @@ class FlatlandServer extends Protocol {
 						// and everyone currently inside it
 						doomed.send( null, notice );
 
-						removeWorldFile( doomed.name )
+						stoppedSaving.then(()=>removeWorldFile( doomed.name ))
 							.then( ( gone ) => {
 								console.log( "Deleted world '" + doomed.name
 										+ "' (stored:", gone, ") by", who );
@@ -242,26 +275,77 @@ class FlatlandServer extends Protocol {
 								console.log( "SEND WORLD:\n", JSOX.stringify( world ) );
 								ws.send( JSOX.stringify(
 									{ op : "world", world : world } ) );
-							} );
+							} ).catch(error=>ws.send(JSOX.stringify({op:"error",error:"Could not load world: "+error.message})));
 						}
+					} else if( msg.op === 'loadBots' || msg.op === 'saveBots' ) {
+						const world=state.world;
+						const answer=payload=>{if(ws.readyState===1)ws.send(JSOX.stringify({op:'botStorage',requestId:msg.requestId,...payload}));};
+						if(!world || world.deleted || msg.worldName!==world.name)answer({error:'Open the requested world before accessing its bots.'});
+						else world.bots(msg).then(data=>answer({data})).catch(error=>answer({error:error.message,code:error.code}));
+					} else if( msg.op === "editHandle3D" ) {
+						try {editInteriorHandle(state.World,msg);}
+						catch(error){ws.send(JSOX.stringify({op:'error',error:error.message}));}
+					} else if( msg.op === "editWall3D" ) {
+						try {editInteriorWall(state.World,msg);}
+						catch(error){ws.send(JSOX.stringify({op:'error',error:error.message}));}
+					} else if( msg.op === "setSectorHeights" ) {
+						try {
+							if(!state.World) throw new Error('Open a world first.');
+							editSectorHeights(state.World,msg.id,msg.floorHeight,msg.ceilingHeight);
+						} catch(error) {ws.send(JSOX.stringify({op:'error',error:error.message}));}
+					} else if( msg.op === "peelWall" || msg.op === "deleteSector" ) {
+						try {
+							if( msg.op === 'deleteSector' ) editPlanarGeometry(state.World,w=>w.deleteSector(msg.id));
+							else {
+								const wall = state.World?.walls[msg.id];
+								if( !wall ) throw new Error('The wall no longer exists.');
+								editPlanarGeometry(state.World,w=>w.walls[msg.id].peel());
+							}
+						} catch(error) { ws.send(JSOX.stringify({op:'error',error:error.message})); }
+					} else if( msg.op === "splitWall" ) {
+						try {
+							const wall = state.World?.walls[msg.wall];
+							if( !wall ) throw new Error('The marked wall no longer exists.');
+							editPlanarGeometry(state.World,w=>w.walls[msg.wall].splitAlong(msg.start,msg.end));
+						} catch(error) { ws.send(JSOX.stringify({op:'error',error:error.message})); }
+					} else if( msg.op === "mergeWalls" ) {
+						const first = state.World?.walls[msg.first];
+						const second = state.World?.walls[msg.second];
+						try {
+							if( !first || !second ) throw new Error('The marked walls no longer exist.');
+							editPlanarGeometry(state.World,w=>w.walls[msg.first].weld(w.walls[msg.second]));
+						} catch(error) { ws.send(JSOX.stringify({op:'error',error:error.message})); }
+					} else if( msg.op === "endDrag" ) {
+						state.lockCreated = null;
+						state.gridDrag = {};
 					} else if( msg.op === "move" ) {
+						if( !state.World ) return;
+						if( state.lockCreated && state.World.walls[state.lockCreated.id] !== state.lockCreated )
+							state.lockCreated = null;
+						if( msg.t === 'S' ? !state.World.sectors[msg.id] : !state.World.walls[msg.wid] ) return;
+						if(msg.gridLock && Number.isFinite(msg.scale) && msg.scale>0) {
+							const wall=state.lockCreated || state.World.walls[msg.wid];
+							const point=msg.t==='S' ? state.World.sectors[msg.id].origin
+								: msg.t==='e0' ? wall.from : (msg.t==='e1'||msg.t==='s') ? wall.to : wall.line.r.o;
+							const delta=gridDragDelta(state.gridDrag,point,msg.x,msg.y,gridSpacing(msg.scale),msg.t+':'+(msg.t==='S'?msg.id:wall.id));
+							msg.x=delta.x; msg.y=delta.y;
+							if(msg.t==='s') { if(!wall.line.to) return; msg.x/=wall.line.to; msg.y/=wall.line.to; }
+							if(!msg.x && !msg.y) return;
+						} else state.gridDrag={};
+						try {
 						// console.log( "Server should use this to update also...");
 						if( msg.t === 'S' ) {
-							state.World.moveSector( msg.id, msg.x, msg.y, msg.lock );
+							editPlanarGeometry(state.World,w=>w.moveSector( msg.id, msg.x, msg.y, msg.lockSlope ));
 							// const m = JSOX.stringify(msg );
 							// state.world.send( ws, m );
 						}
 						if( msg.t === 'o' ) {
 							let newWall = null;
 							if( msg.lockCreate && !state.lockCreated ) {
-								const curwall = state.World.walls[ msg.id ];
-								newWall = curwall.addConnectedSector( 25 / msg.scale );
+								newWall = editPlanarGeometry(state.World,w=>w.walls[msg.wid].addConnectedSector(25*msg.scale));
 								state.lockCreated = newWall;
 							} else {
-								if( !msg.lockCreate )
-									state.lockCreated = null;
-								state.World.walls[ msg.wid ].move( msg.x, msg.y
-																, msg.lockCreate );
+								editPlanarGeometry(state.World,w=>w.walls[state.lockCreated?.id ?? msg.wid].move(msg.x,msg.y,msg.lockSlope));
 							}
 							state.World.on( "update" );
 							if( newWall ) {
@@ -273,25 +357,23 @@ class FlatlandServer extends Protocol {
 							// state.world.send( ws, m );
 						}
 						if( msg.t === 's' ) {
-							state.World.walls[ msg.wid ].turn( msg.x, msg.y
-															, msg.lock );
+							editPlanarGeometry(state.World,w=>w.walls[msg.wid].turn(msg.x,msg.y,msg.lockSlope));
 							state.World.on( "update" );
 							// const m = JSOX.stringify(msg );
 							// state.world.send( ws, m );
 						}
 						if( msg.t === 'e0' ) {
-							state.World.walls[ msg.wid ].setStart( msg.x, msg.y
-																, msg.lock );
+							editPlanarGeometry(state.World,w=>w.walls[msg.wid].setStart(msg.x,msg.y,msg.lockSlope,msg.lockLineOrigin));
 							state.World.on( "update" );
 						}
 						if( msg.t === 'e1' ) {
-							state.World.walls[ msg.wid ].setEnd( msg.x, msg.y
-															, msg.lock );
+							editPlanarGeometry(state.World,w=>w.walls[msg.wid].setEnd(msg.x,msg.y,msg.lockLineOrigin,msg.lockSlope));
 							state.World.on( "update" );
 							// world.walls[msg.wall].move( msg.x, msg.y );
 							// const m = JSOX.stringify(msg );
 							// state.world.send( ws, m );
 						}
+						} catch(error){ws.send(JSOX.stringify({op:'error',error:error.message}));}
 					} else if( msg.op === "create" ) {
 						if( msg.sub === "world" ) {
 							console.log( "Lookup", root, msg.name );
@@ -347,12 +429,13 @@ class FlatlandServer extends Protocol {
 												newWorld.addPlayer( ws );
 												newWorld.world.then( ( world ) => {
 													state.World = world;
+													state.world = newWorld;
 													ws.send( JSOX.stringify( {
 														op : "world"
 														,
 														world : world
 													} ) );
-												} )
+												} ).catch(error=>ws.send(JSOX.stringify({op:"error",error:"Could not create world: "+error.message})));
 											}
 										} );
 									}
@@ -410,6 +493,7 @@ async function removeWorldFile( name ) {
 	const idx = root.files.findIndex( f => f.name === name );
 	if( idx < 0 ) return false;
 	const file = root.files[ idx ];
+	await objectWorlds.deleteWorld(file.id);
 	try {
 		await storage.delete( file.id );
 	} catch( err ) {
@@ -422,15 +506,10 @@ async function removeWorldFile( name ) {
 
 function setupWorldEvents( newWorld, world ) {
 	const sendBuffer = [];
+	let topologyDirty = false;
+	world.on('topology', () => { topologyDirty = true; });
 
-	const lines      = [];
 	world.on( "update", () => {
-		for( let line of lines ) {
-			if( line.dirty ) {
-				enque( line, { op : 'Line', id : line.id, data : line } );
-				line.dirty = false;
-			}
-		}
 		flush();
 	} );
 	console.trace( "World walls doesn't have events now??", world )
@@ -444,18 +523,19 @@ function setupWorldEvents( newWorld, world ) {
 		enque( sector, { op : "Sector", id : sector.id, data : sector } );
 	} );
 	world.lineSet.on( "update", ( line ) => {
-		if( !lines.find( l => l === line ) ) {
-			lines.push( line );
-		}
+		enque( line, { op : 'Line', id : line.id, data : line } );
 	} );
 
 	world.wallSet.on( "create", ( wall ) => {
+		topologyDirty = true;
 		enque( wall, { op : 'wall', id : wall.id, wall : wall } );
 	} );
 	world.sectorSet.on( "create", ( sector ) => {
+		topologyDirty = true;
 		enque( sector, { op : 'sector', id : sector.id, sector : sector } );
 	} );
 	world.lineSet.on( "create", ( line ) => {
+		topologyDirty = true;
 		enque( line, { op : 'line', id : line.id, line : line } );
 	} );
 
@@ -476,16 +556,19 @@ function setupWorldEvents( newWorld, world ) {
 			     = sendBuffer.find( b => ( b.id === obj.id && b.t === type ) );
 			if( !oldbuffer )
 				sendBuffer.push( { t : type, id : obj.id
-				                 , msg : JSOX.stringify( msg ) } );
+				                 , msg : msg } );
 			else
-				oldbuffer.msg = JSOX.stringify( msg );
+				oldbuffer.msg = msg;
 		} else {
-			sendBuffer.push( { t : null, id : 0, msg : JSOX.stringify( msg ) } );
+			sendBuffer.push( { t : null, id : 0, msg : msg } );
 		}
 	}
 	function flush() {
-		if( !sendBuffer.length ) return;
-		const buf = sendBuffer.map( (b)=>b.msg ). join( '' );
+		if( !sendBuffer.length && !topologyDirty ) return;
+		const buf = topologyDirty
+			? JSOX.stringify( { op: 'worldUpdate', world } )
+			: sendBuffer.map( b => JSOX.stringify(b.msg) ).join('');
+		topologyDirty = false;
 		// console.log( "--- WORLD UPDATE flush pending changes to all ----", buf
 		// );
 		sendBuffer.length = 0;
@@ -512,6 +595,21 @@ class ClientState {
 	world       = null; // extend socket.
 	lastMessage = Date.now();
 	lockCreated = null;
+	gridDrag = {};
 	// console.log( "Connect:", ws );
 	constructor( ws ) { this.ws = ws; }
 }
+
+// Task-manager stops and ordinary Ctrl-C flush pending edits before exiting.
+let stopping = false;
+for(const signal of ['SIGINT','SIGTERM','SIGBREAK']) process.on(signal,async()=>{
+	if(stopping) return; stopping=true;
+	try {
+		await Promise.all(l.worlds.map(world=>world.flushSave()));
+		await objectWorlds.flush();
+		// New file IDs are published by ObjectStorage's directory idle timer.
+		await new Promise(resolve=>setTimeout(resolve,200));
+		process.exit(0);
+	}
+	catch(error) {console.error('Final world save failed:',error); stopping=false;}
+});

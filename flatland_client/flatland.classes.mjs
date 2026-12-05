@@ -64,15 +64,18 @@ class Pool {
 			return r;
 		}
 		if( this.#free.length ){
-			const r = this.#free.pop();
-			opts && r.set( opts );
+			const previous = this.#free.pop();
+			const r = new this.#class(this,opts);
+			r.id = previous.id;
 			this.#used[r.id] = r;
+			this.on("create", r );
 			this.parent.on("create", r );
 			return r;
 		}else {
 			const r = new this.#class(this,opts);
 			r.id = this.#used.length;
 			this.#used.push(r);
+			this.on("create", r );
 			this.parent.on("create", r );
 			return r;
 		}
@@ -92,6 +95,7 @@ class Pool {
 				r.id = id; // fresh member, so this takes without a move()
 			}
 			this.#used[id] = r;
+			this.on( "create", r );
 			this.parent.on( "create", r );
 		}
 		if( opts ) r.set( opts );
@@ -508,6 +512,7 @@ class LineMsg {
 }
 
 class Line extends PoolMember{
+	planeTilt = 0; // normal displacement per unit Z; shared by mated walls
 	r = new Ray();
 	from = -Infinity;
 	#pFrom = new Vector();
@@ -538,7 +543,7 @@ class Line extends PoolMember{
 		if( !this.r.n.x&& !this.r.n.y &&!this.r.n.z ) {
 			console.trace( "Line being sent with a normal that is 0 long...", this );
 		}
-		return stringifier.stringify( {id:this.id,r:this.r, t:this.to,f:this.from});
+		return stringifier.stringify( {id:this.id,r:this.r, t:this.to,f:this.from,planeTilt:this.planeTilt});
 	}
 	static fromJSOX( field,val ) {
 		try {
@@ -553,12 +558,13 @@ class Line extends PoolMember{
 			const line = ( this.id === undefined )
 			           ? localParseState.world.getLine()          // no id sent; allocate
 			           : localParseState.world.lineSet.getById( this.id );
-			if( this.r !== undefined && this.r !== null ) line.r = this.r;
+			if( this.r !== undefined && this.r !== null ) line.r.set(this.r);
 			// short names are what toJSOX emits; long ones appear in older payloads
 			if( this.f    !== undefined ) line.from = this.f;
 			if( this.t    !== undefined ) line.to   = this.t;
 			if( this.from !== undefined ) line.from = this.from;
 			if( this.to   !== undefined ) line.to   = this.to;
+			if( this.planeTilt !== undefined ) line.planeTilt = this.planeTilt;
 			return line;
 		}catch(err) {
 			console.log( "Line failure:", err );
@@ -568,6 +574,7 @@ class Line extends PoolMember{
 	set( opts ) {
 		let changed = false;
 		if( opts instanceof Line ){
+			if(this.planeTilt!==opts.planeTilt){this.planeTilt=opts.planeTilt;changed=true;}
 			if( isNaN( opts.r.n.x ) ) {
 				console.trace( "Found NaN");
 			}
@@ -596,6 +603,7 @@ class Line extends PoolMember{
 		} 
 
 		else if( "id" in opts ) { 
+			if(opts.planeTilt!==undefined)this.planeTilt=opts.planeTilt;
 			if( opts.id !== this.id ) throw new Error( "Mismatch ID");
 			console.trace( "passed a thing that looks like a line maybe?", opts );
 			this.r.set( opts.r );
@@ -710,6 +718,7 @@ function sectorToJSOX(stringifier ) {
 
 
 class Wall extends PoolMember{
+	peelMate = null;
 	#flags = {
 		bUpdating : false, // set this while updating to prevent recursion..
 		detached : false, // joined by joined FAR
@@ -832,12 +841,80 @@ class Wall extends PoolMember{
 		return this.#sector;
 	}
 	weld( wall ) {
-		if( !this.into && !wall.into ) {
-			this.into = wall.into;
-			wall.into = this.into;
-		}else {
-			throw new Error( "One of the walls is already linked" );
+		if( this === wall || this.sector === wall.sector || this.into || wall.into )
+			throw new Error('Mark two unjoined walls in different sectors.');
+		const distance = (a,b) => (a.x-b.x)**2 + (a.y-b.y)**2;
+		const reverse = distance(this.from,wall.to)+distance(this.to,wall.from)
+			< distance(this.from,wall.from)+distance(this.to,wall.to);
+		// Preserve the remote endpoints of the second wall's neighbours while
+		// bringing its endpoints onto the first wall in the nearest orientation.
+		const start = reverse ? this.to : this.from;
+		const end = reverse ? this.from : this.to;
+		wall.line.r.o.add(start,end).scale(0.5);
+		wall.line.r.n.sub(end,start);
+		wall.line.from = -0.5; wall.line.to = 0.5;
+		const changed = [];
+		wall.updateMating(changed, false, true);
+		if( reverse ) {
+			[wall.start,wall.end] = [wall.end,wall.start];
+			[wall.start_at_end,wall.end_at_end] = [wall.end_at_end,wall.start_at_end];
+			for( const neighbour of [wall.start,wall.end] ) {
+				if( neighbour.start === wall ) neighbour.start_at_end = !neighbour.start_at_end;
+				if( neighbour.end === wall ) neighbour.end_at_end = !neighbour.end_at_end;
+			}
 		}
+		wall.line = this.line;
+		for( const edge of [this,wall] ) {
+			if( edge.peelMate ) edge.peelMate.peelMate = null;
+			edge.peelMate = null;
+		}
+		this.into = wall; wall.into = this;
+		this.parent.on('topology');
+		this.parent.on('update');
+	}
+
+	splitAlong(start,end) {
+		const direction = new Vector().sub(end,start);
+		const hit = FindIntersectionTime(direction,start,this.line.r.n,this.line.r.o);
+		if( !hit || hit.t1 < 0 || hit.t1 > 1 ) throw new Error('The mark does not cross this wall.');
+		return this.splitAt(new Vector().addScaled(start,direction,hit.t1));
+	}
+
+	splitAt(point) {
+		const line = this.line;
+		const n = line.r.n;
+		const length2 = n.x*n.x+n.y*n.y+n.z*n.z;
+		const t = ((point.x-line.r.o.x)*n.x+(point.y-line.r.o.y)*n.y+(point.z-line.r.o.z)*n.z)/length2;
+		const fraction = (t-line.from)/(line.to-line.from);
+		if( !Number.isFinite(fraction) || fraction <= 1e-6 || fraction >= 1-1e-6 )
+			throw new Error('Mark the interior of the wall to split it.');
+		const cut = new Vector().addScaled(line.r.o,n,t);
+		if( new Vector().sub(cut,point).length > 1e-6 ) throw new Error('Split point is not on the wall.');
+		const from = line.from, to = line.to;
+		const origin = new Vector().set(line.r.o);
+		const secondLine = this.parent.getLine({ray:new Ray(
+			new Vector().addScaled(origin,n,(t+to)/2),new Vector().set(n)),from:(t-to)/2,to:(to-t)/2});
+		secondLine.planeTilt=line.planeTilt;
+		line.r.o.addScaled(origin,n,(from+t)/2);
+		line.from = (from-t)/2; line.to = (t-from)/2;
+		const insert = wall => {
+			const next = this.parent.getWall({line:secondLine,sector:wall.sector});
+			next.start = wall; next.start_at_end = true;
+			next.end = wall.end; next.end_at_end = wall.end_at_end;
+			if( next.end.start === wall ) next.end.start = next;
+			else if( next.end.end === wall ) next.end.end = next;
+			wall.end = next; wall.end_at_end = false;
+			wall.sector.dirty = true;
+			return next;
+		};
+		const second = insert(this);
+		if( this.into ) {
+			const secondMate = insert(this.into);
+			second.into = secondMate; secondMate.into = second;
+		}
+		this.parent.on('topology');
+		this.parent.on('update');
+		return second;
 	}
 	countWalls() {
 		let pCur = this;
@@ -866,6 +943,31 @@ class Wall extends PoolMember{
 
 		other.into = null;
 		this.into = null;
+	}
+
+	peel() {
+		if( !this.into ) throw new Error('This wall is not joined.');
+		const other = this.into;
+		this.gap();
+		this.peelMate = other; other.peelMate = this;
+		this.parent.on('topology');
+		this.parent.on('update');
+	}
+
+	peelEndpointPinned(atEnd) {
+		if( !this.peelMate ) return false;
+		const queue = [[this,atEnd]], seen = new Set();
+		while( queue.length ) {
+			const [wall,end] = queue.pop();
+			if( wall === this.peelMate && end === atEnd ) return true;
+			const key = `${wall.id}:${end}`;
+			if( seen.has(key) ) continue;
+			seen.add(key);
+			const neighbour = end ? wall.end : wall.start;
+			if( neighbour ) queue.push([neighbour,end ? wall.end_at_end : wall.start_at_end]);
+			if( wall.into ) queue.push([wall.into,end]);
+		}
+		return false;
 	}
 
 	/**
@@ -932,64 +1034,30 @@ class Wall extends PoolMember{
 		}
 	}
 
-	addConnectedSector( wall, offset )
+	addConnectedSector( offset )
 	{
-		let ps;
-		const world = this.parent;//GetSetMember( WORLD, &g.worlds, iWorld );
-		const pOldSect = this;//wall.sector;
-
-		// build a new sector off of the given wall...
-		// returns current wall... 
-		if( !wall.into )
-		{
-			let pls;
-			let pNewWall;
-			let new_wall, lastwall;
-			let o = new Vector(), n = new Vector();
-			pls = wall.line;//GetSetMember( FLATLAND_MYLINESEG, &world.lines, wall.iLine );
-			ps = world.sectorSet.get();//GetFromSet( SECTOR, &world.sectors );
-
-			ps.name = null;
-			ps.texture = pOldSect.texture;
-
-			// Uses exactly the same line....
-			new_wall = world.wallSet.get( {line:wall.line, sector:ps} );
-			ps.wall = new_wall;
-
-			// fix up into links... for now new sectors are bi-directional
-			pNewWall.into = wall;
-			wall.into	 = pNewWall;
-
-			n.crossproduct( Vector.Z, pls.r.n );
-			n.normalize( );
-			o.add( n, pls.r.o );
-
-			if( pOldSect.contains( o ) )
-				n.scale( -1 );
-
-			o.addscaled( pls.r.o, pls.r.n, pls.dTo );
-			const wall1 = world.wallSet.get( {start:new_wall, end:null, startAtEnd:true, endAtEnd:false, using:{o, n} } );
-
-			o.addscaled( pls.r.o, pls.r.n, pls.dFrom );
-			const wall2 = world.wallSet.get( {start:new_wall, end:null, startAtEnd:false, endAtEnd:false, using:{o, n} } );
-
-			pls = wall.line.clone();
-			// give it some substanstial offset...
-			pls.r.o.addscaled( pls.r.o, n, offset );
-
-			lastwall = world.wallSet.get( { start:wall1, end:wall2, startAtEnd:true, endAtEnd:true, using:pls } );
-
-			//ComputeSectorPointList( iWorld, iSector, NULL );
-			//ComputeSectorOrigin( iWorld, iSector );
-
-			ps.r.n.set( Vector.Y );
-			{
-				//_POINT min, max;
-				//GetSectorMinMax( ps, min, max );
-			}
-			return lastwall ; // return last line created - opposing line fit for updating.
-		}
-		return this.insertConnectedSector( iWall, offset );
+		const wall = this;
+		const previousMate = wall.into;
+		if( previousMate ) wall.gap();
+		const world = this.parent;
+		const normal = new Vector().crossproduct( Vector.Z, wall.line.r.n ).normalize();
+		const midpoint = new Vector().add( wall.from, wall.to ).scale( 0.5 );
+		if( wall.sector.contains( new Vector().addScaled( midpoint, normal, 0.001 ) ) ) normal.scale( -1 );
+		const mate = world.getWall( { line: wall.line } );
+		const sector = world.getSector( { firstWall: mate, normal: Vector.Z } );
+		sector.texture = wall.sector.texture;
+		sector.floorHeight = wall.sector.floorHeight;
+		sector.ceilingHeight = wall.sector.ceilingHeight;
+		mate.into = wall;
+		wall.into = mate;
+		const side1 = world.getWall( { start: mate, startAtEnd: true, using: new Ray( new Vector().set( wall.to ), new Vector().set( normal ) ) } );
+		const side2 = world.getWall( { start: mate, startAtEnd: false, using: new Ray( new Vector().set( wall.from ), new Vector().set( normal ) ) } );
+		const outer = world.getWall( { start: side1, startAtEnd: true, end: side2, endAtEnd: true,
+			using: new Ray( new Vector().addScaled( wall.line.r.o, normal, offset ), new Vector().set( wall.line.r.n ) ) } );
+		sector.r.o.addScaled( midpoint, normal, offset / 2 );
+		sector.checkWalls();
+		if( previousMate ) outer.weld(previousMate);
+		return outer;
 	}
 
 	insertConnectedSector( wall, offset )
@@ -1022,6 +1090,8 @@ class Wall extends PoolMember{
 
 		ps.wall  = new_wall;
 		ps.texture = wall.sector.texture;
+		ps.floorHeight = wall.sector.floorHeight;
+		ps.ceilingHeight = wall.sector.ceilingHeight;
 
 		new_wall.into = iWall;
 		wall.into	 = new_wall;
@@ -1476,21 +1546,74 @@ class Wall extends PoolMember{
 	
 	}
 
+	moveSlopeLocked(x,y) {
+		const line = this.line;
+		const origin = new Vector().set(line.r.o);
+		origin.x += x; origin.y += y;
+		const edits = [];
+		const affected = new Set();
+		for( const atEnd of [false,true] ) {
+			// A vertex can belong to multiple sectors. Follow joins around the
+			// vertex so all copies receive the same intersection and bounds.
+			const queue = [[this,atEnd]], seen = new Set(), vertex = [];
+			while(queue.length) {
+				const [wall,end] = queue.pop(), key = `${wall.id}:${end}`;
+				if(seen.has(key)) continue;
+				seen.add(key); vertex.push([wall,end]);
+				const neighbour = end ? wall.end : wall.start;
+				if(neighbour) queue.push([neighbour,end ? wall.end_at_end : wall.start_at_end]);
+				if(wall.into) queue.push([wall.into,end]);
+			}
+			let point = null;
+			for( const [wall] of vertex ) {
+				if(wall.line === line) continue;
+				const other = wall.line;
+				const intersection = FindIntersectionTime(line.r.n,origin,other.r.n,other.r.o);
+				if(intersection) { point = new Vector().addScaled(origin,line.r.n,intersection.t1); break; }
+			}
+			// Collinear split segments keep their existing virtual endpoint.
+			point ||= new Vector().set(atEnd ? this.to : this.from);
+			if(this.peelEndpointPinned(atEnd) && !Near(point,atEnd ? this.to : this.from)) return false;
+			for( const [wall,end] of vertex ) {
+				const ray = wall.line.r, o = wall.line === line ? origin : ray.o;
+				const n = ray.n, length2 = n.x*n.x+n.y*n.y+n.z*n.z;
+				if(!length2) return false;
+				const t = ((point.x-o.x)*n.x+(point.y-o.y)*n.y+(point.z-o.z)*n.z)/length2;
+				if(!Number.isFinite(t) || !Near(new Vector().addScaled(o,n,t),point)) return false;
+				edits.push({line:wall.line,end,t}); affected.add(wall);
+			}
+		}
+		// Commit together: an incompatible junction must not leave half a move.
+		line.r.o.set(origin);
+		for(const edit of edits) edit.line[edit.end ? 'to' : 'from'] = edit.t;
+		for(const wall of affected) {
+			wall.sector.dirty = true;
+			wall.line.on('update',wall.line);
+		}
+		return true;
+	}
+
 	move( x, y, lock ) {
+		if(lock) return this.moveSlopeLocked(x,y);
+		const pinStart = this.peelEndpointPinned(false), pinEnd = this.peelEndpointPinned(true);
+		if( pinStart && pinEnd ) return;
+		if( pinStart ) return this.setEnd(x,y,false,lock);
+		if( pinEnd ) return this.setStart(x,y,lock,false);
 		this.line.r.o.x += x;
 		this.line.r.o.y += y;
 		
 		const walls = [];		
-		this.updateMating( walls, false, false );
+		this.updateMating( walls, lock, false );
 		for( let wall of walls )
 			wall.line.on("update", wall.line );
 	}
 
 	turn( x, y, lock ) {
+		if( this.peelEndpointPinned(false) || this.peelEndpointPinned(true) ) return;
 		this.line.r.n.x += x;
 		this.line.r.n.y += y;
 		const walls = [];		
-		this.updateMating( walls, true, false );
+		this.updateMating( walls, lock, false );
 		this.line.on("update", this.line );
 		for( let wall of walls )
 			wall.line.on("update", wall.line );
@@ -1498,6 +1621,9 @@ class Wall extends PoolMember{
 	}
 
 	setStart(x,y, mateLock, lock){
+		// Peel pins an endpoint to its connected junction, not to world space.
+		// Direct endpoint edits move that junction through updateMating; the
+		// origin/turn operations separately prevent tearing a pinned end away.
 		const startWas = this.from;
 		const endWas = this.to;
 		if( lock ) {
@@ -1594,13 +1720,13 @@ class Wall extends PoolMember{
 		           : localParseState.world.wallSet.getById( this.id );
 
 		// a nested message may not have been finalized yet; take its subject if so
-		const of = v => ( v instanceof WallMsg ) ? v.wall
-		              : ( v instanceof LineMsg ) ? v.line : v;
+		const of = v => v; // Keep forward references until the world is complete.
 
 		if( this.end          !== undefined ) wall.end          = of( this.end );
 		if( this.start        !== undefined ) wall.start        = of( this.start );
 		if( this.line         !== undefined ) wall.line         = of( this.line );
 		if( this.into         !== undefined ) wall.into         = this.into;
+		if( this.peelMate     !== undefined ) wall.peelMate     = this.peelMate;
 		if( this.end_at_end   !== undefined ) wall.end_at_end   = this.end_at_end;
 		if( this.start_at_end !== undefined ) wall.start_at_end = this.start_at_end;
 		return wall;
@@ -1638,6 +1764,8 @@ class SectorMsg {
 
 
 class Sector extends PoolMember{
+	floorHeight = 0;
+	ceilingHeight = 3;
 	#flags = {
 		bBody : false,
 	 	bStaticBody : false,
@@ -1666,6 +1794,8 @@ class Sector extends PoolMember{
 		if( "r" in opts ) {
 			this.r.set( opts.r );
 		}
+		if(opts.floorHeight !== undefined) this.floorHeight=opts.floorHeight;
+		if(opts.ceilingHeight !== undefined) this.ceilingHeight=opts.ceilingHeight;
 		if( "id" in opts ) {
 			if( this.name === null ) this.name = null;
 			else this.name = this.parent.names[this.name];
@@ -1801,10 +1931,10 @@ class Sector extends PoolMember{
 		const pSector = this;
 		pCur = pStart = pSector.wall;
 		//lprintf( "------ SECTOR %d --------------", n );
-		if( NearValue( p, this.r.o ) )
+		if( Near( p, this.r.o ) )
 		{
 			//lprintf( ".." );
-			return pSector;
+			return true;
 		}
 		norm.sub( p, this.r.o );
 		do
@@ -1855,7 +1985,7 @@ class Sector extends PoolMember{
 				//console.log( "Intersects somewhere.. %d<%d<%d %d<%d<%d", 0.0
 				//         , r.t1, 1.0, plsCur.from, r.t2, plsCur.to );
 				if( (-1 <= r.t1) && (r.t1 <= 1) &&
-					(((plsCur.from <= r.t2) && (r.t2 <= plsCur.to)) ) )
+					((Math.min(plsCur.from,plsCur.to) <= r.t2) && (r.t2 <= Math.max(plsCur.from,plsCur.to))) )
 				{
 				return pCur;
 				}
@@ -1908,9 +2038,11 @@ class Sector extends PoolMember{
 		             ? localParseState.world.getSector()          // no id sent; allocate
 		             : localParseState.world.sectorSet.getById( this.id );
 		if( this.name    !== undefined ) sector.name    = this.name;
-		if( this.r       !== undefined ) sector.r       = this.r;
+		if( this.r       !== undefined ) sector.r.set(this.r);
 		if( this.texture !== undefined ) sector.texture = this.texture;
 		if( this.wall    !== undefined ) sector.wall    = this.wall;
+		if( this.floorHeight !== undefined ) sector.floorHeight = this.floorHeight;
+		if( this.ceilingHeight !== undefined ) sector.ceilingHeight = this.ceilingHeight;
 		sector.dirty = true;
 		return sector;
 		}catch(err) {
@@ -2009,6 +2141,51 @@ class World {
 	}
 
 
+	restoreSectorOwners() {
+		for( const sector of this.sectors ) {
+			if( !sector?.wall ) continue;
+			let wall = sector.wall;
+			const end = [true];
+			do { wall.sector = sector; wall = wall.next(end); } while( wall !== sector.wall );
+		}
+		return this;
+	}
+
+	deleteSector(id) {
+		const sector = this.sectors[id];
+		if( !sector ) throw new Error('The sector no longer exists.');
+		const removed = [];
+		const end = [true];
+		let wall = sector.wall;
+		do { removed.push(wall); wall = wall.next(end); } while(wall !== sector.wall);
+		const lines = new Set(removed.map(w=>w.line));
+		for( const wall of removed ) {
+			if( wall.into ) { wall.into.into = null; wall.into = null; }
+			if( wall.peelMate ) { wall.peelMate.peelMate = null; wall.peelMate = null; }
+			this.wallSet.drop(wall);
+		}
+		this.sectorSet.drop(sector);
+		for( const line of lines )
+			if( !this.walls.some(w=>w?.line === line) ) this.lineSet.drop(line);
+		this.on('topology'); this.on('update');
+	}
+
+	findWallsAlong(start, end) {
+		const direction = new Vector().sub(end,start);
+		const hits = [];
+		const seen = new Set();
+		for( const wall of this.walls ) {
+			if( !wall || seen.has(wall.line) ) continue;
+			const line = wall.line;
+			const hit = FindIntersectionTime(direction,start,line.r.n,line.r.o);
+			if( hit && hit.t1 >= 0 && hit.t1 <= 1 &&
+				hit.t2 >= Math.min(line.from,line.to) && hit.t2 <= Math.max(line.from,line.to) ) {
+				hits.push({wall, t:hit.t1}); seen.add(line);
+			}
+		}
+		return hits.sort((a,b)=>a.t-b.t).map(hit=>hit.wall);
+	}
+
 	createSector( wall, x, y ) {
 		const w = this.getWall( { mating:wall } );
 
@@ -2065,7 +2242,7 @@ class World {
 
 	getSectorAround( o ) {
 		for( let sector of this.sectors ) {
-			if( sector.contains( o ) ) return sector;
+			if( sector?.contains( o ) ) return sector;
 		}
 	}
 
@@ -2077,6 +2254,16 @@ class World {
 		//console.log( "TRIGGER UPDATE", walls, this.#events );
 		if( walls.length )
 			this.on( "update" );
+	}
+
+	setSectorHeights(id,floorHeight,ceilingHeight) {
+		const sector=this.sectors[id];
+		if(!sector) throw new Error('The sector no longer exists.');
+		if(!Number.isFinite(floorHeight) || !Number.isFinite(ceilingHeight) || floorHeight>=ceilingHeight)
+			throw new Error('Floor and ceiling must be finite, with the ceiling above the floor.');
+		sector.floorHeight=floorHeight;sector.ceilingHeight=ceilingHeight;
+		sector.dirty=true;
+		this.on('update');
 	}
 
 	on( event, data, data2 ) {

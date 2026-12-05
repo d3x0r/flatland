@@ -10,11 +10,12 @@
     "start": "node --inspect --import sack.vfs/import server/server.mjs",
     "debug": "gdb --args node --inspect --import sack.vfs/import server/server.mjs",
     "test": "node --inspect --experimental-loader=sack.vfs/import.mjs test.js",
-    "link": "npm link @d3x0r/popups jsox sack.vfs @d3x0r/srg2 @d3x0r/user-database-remote @d3x0r/socket-service @d3x0r/object-storage"
+    "link": "npm link --ignore-scripts @d3x0r/popups2 jsox sack.vfs @d3x0r/srg2 @d3x0r/user-database-remote @d3x0r/socket-service @d3x0r/object-storage @d3x0r/brainboard"
   },
   "dependencies": {
+    "@d3x0r/brainboard": "^1.0.0",
     "@d3x0r/object-storage": "latest",
-    "@d3x0r/popups": "latest",
+    "@d3x0r/popups2": "latest",
     "@d3x0r/socket-service": "latest",
     "@d3x0r/srg2": "latest",
     "@d3x0r/user-database-remote": "^1.0.3",

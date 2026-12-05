@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Bot Brainboard</title>
+<link rel="stylesheet" href="/node_modules/@d3x0r/popups2/styles.css">
+<style>
+body{margin:0;background:#152021;color:#e0eeee;font:13px system-ui}button,input,select{font:inherit}header{padding:8px;background:#243537;position:sticky;top:0;z-index:2}header p{margin:5px 0}#layout{display:flex;align-items:flex-start;gap:8px}#board{width:720px;flex-shrink:0;overflow:auto;height:590px;background:#807755}#board canvas{display:block}#monitor{min-width:250px;max-height:590px;overflow:auto}table{border-collapse:collapse;width:100%}td{padding:4px;border-bottom:1px solid #405657}input{width:62px}tr.selected{background:#33544c}#status{color:#fcd58e}a{color:#90e6e1}
+</style></head><body>
+<header><b id="title">Bot Brainboard</b> <button id="save">Save bots</button> <button id="preset">Avoid walls preset</button> <button id="blank">Unwired ports</button>
+<label>Edit scope <select id="scope"><option value="shared">Shared design</option><option value="private">Just this bot</option></select></label> <span id="sharing"></span>
+<p>Drag from a node’s outer cell to another node’s outer cell to wire it; drag its centre to move it. Right-click empty board space for neurons and Body inputs/outputs. Select a row to adjust threshold or synapse gain.</p><span id="status" role="status">Loading Brainboard…</span></header>
+<div id="layout"><div id="board"></div><div id="monitor"><table><tbody id="rows"></tbody></table></div></div>
+<script type="module" src="/bot-brain-board.mjs"></script></body></html>

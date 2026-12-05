@@ -1,0 +1,30 @@
+import assert from 'node:assert/strict';
+import {BotViewer} from '../flatland_client/bot-view.mjs';
+import {BotDesigns} from '../flatland_client/bot-designs.mjs';
+import {BotBody} from '../flatland_client/bot-world.mjs';
+
+const a=new BotBody(1,{x:2,y:3,yaw:1,sectorId:0}),b=new BotBody(2,{x:4,y:3,yaw:2,sectorId:0});
+a.storageId='body-a';a.designId='old';b.designId='next';a.ready=b.ready=true;
+const designs=new BotDesigns(()=>[a,b],()=>{});
+designs.restore([{id:'old',name:'Scout',circuit:'[]'},{id:'next',name:'Explorer',circuit:'[{pc:neuron}]'}]);
+designs.assign('old',a);designs.assign('next',b);
+const pose={...a.pose},brain=a.brain,stem=a.stem,loaded=[];let saves=0,fail=false,hold;
+const board={async replaceDesign(circuit){a.ready=false;loaded.push(circuit);if(fail){fail=false;throw new Error('load failed');}if(hold)await hold;a.ready=true;designs.ready(a,circuit);}};
+const viewer={sim:{bots:[a,b]},selected:1,replacementDesign:{value:'next'},storage:{blocked:false},frames:new Map([[1,{contentWindow:{botBoard:board}}]]),designs,
+  editBrain(){},updateDesignLabels(){},notice(text){this.message=text;},changed(){saves++;}};
+await BotViewer.prototype.switchDesign.call(viewer);
+assert.equal(a.designId,'next');assert.equal(a.savedBoard,b.savedBoard);assert.deepEqual(designs.members(a),[a,b]);
+assert.deepEqual(a.pose,pose);assert.equal(a.storageId,'body-a');assert.equal(a.brain,brain);assert.equal(a.stem,stem);assert.notEqual(a.brain,b.brain);assert.equal(saves,1);
+await BotViewer.prototype.switchDesign.call(viewer);assert.equal(loaded.length,1,'same design is a no-op');
+viewer.replacementDesign.value='old';fail=true;
+await BotViewer.prototype.switchDesign.call(viewer);
+assert.equal(a.designId,'next');assert.equal(a.ready,true);assert.match(viewer.message,/load failed/);assert.equal(saves,1);
+let release;hold=new Promise(resolve=>release=resolve);
+const switching=BotViewer.prototype.switchDesign.call(viewer);
+assert.equal(a.ready,false);assert.equal(a.switching,true);
+await BotViewer.prototype.switchDesign.call(viewer);assert.match(viewer.message,/Wait/);
+release();await switching;hold=null;
+assert.equal(a.designId,'old');assert.equal(a.switching,false);assert.deepEqual(a.pose,pose);
+viewer.storage.blocked=true;viewer.replacementDesign.value='next';
+await BotViewer.prototype.switchDesign.call(viewer);assert.equal(a.designId,'old');assert.match(viewer.message,/Reopen/);
+console.log('Bot switching passed: retained body identity and pose, shared design membership, independent brains, load failure rollback and concurrent-switch guard.');

@@ -5,10 +5,13 @@ const app = document.getElementById( "AppContainer" );
 //import {JSOX} from "jsox" 
 //import {popups,Popup} from "@d3x0r/popups"
 import {JSOX} from "/node_modules/jsox/lib/jsox.mjs"
-import {popups,Popup} from "/node_modules/@d3x0r/popups/popups.mjs"
+import {popups,Popup} from "/node_modules/@d3x0r/popups2/bundles/all.js"
 import {ObjectStorage} from "/node_modules/@d3x0r/object-storage/object-storage-remote.mjs"
 //import {workerInterface}  from "/node_modules/@d3x0r/socket-service/swc.js";
 
+import {gridSpacing} from './grid.mjs';
+import {VisibilityViewer} from './visibility-view.mjs';
+import {PortalViewer} from './portal-view.mjs';
 import {classes,Vector} from "./flatland.classes.mjs"
 const parser =  JSOX.begin(processMessage);
 classes.setDecoders( JSOX );
@@ -20,6 +23,9 @@ const localStorage = window.localStorage || { getItem(a){ return undefined;} };
 
 const l = {
 	world : null,
+	visibility : null,
+	portal : null,
+	bots : null,
 	worldName : null, // name of the world open in the editor (World itself has none)
 	canvas : null,
 	scale : 0.05, 
@@ -85,6 +91,9 @@ function openGameSocket( token ) {
 		dispatchChanges();
 	};
 	ws.onclose = function() { 
+		l.bots?.dispose(); l.bots=null;
+		l.portal?.dispose(); l.portal=null;
+		l.visibility?.dispose(); l.visibility=null;
 		l.ws = null;
 		setTimeout( ()=>openGameSocket( token ), 5000 ); // 5 second delay.
 		if( l.editor ) {
@@ -162,6 +171,7 @@ function selectWorld( worldList ){
 		const open = popups.makeButton( row, "New", ()=>{
 			selector.hide();
 			const question = popups.simpleForm( "Enter new world name", "Name:", "My World", (val)=>{
+				l.worldName=val;
 				l.ws.send( JSOX.stringify( {op:'create', sub:"world", name:val } ) );
 				question.remove();
 				//selector.remove();
@@ -207,7 +217,8 @@ const tmp = new Vector();
 const editorState = {
 	lockLineOrigin : false,
 	lockCreate : false,
-	lockSlope : false, 
+	lockSlope : false,
+	gridLock : false,
 	commandClick : false,
 	lockDrag : false,
 };
@@ -222,7 +233,7 @@ let mouse = {
 	, delyaccum : 0
 
 	, mouseLock : {
-		to: null,  // text name of value
+		to: "",  // text name of value
 		drag: false, // is dragging
 		near : null, // vector that is where this is
 	}
@@ -252,39 +263,53 @@ let mouse = {
 	}
 
 	, isNear(o,n) {
-		if( mouse.mouseLock.near ){
-			if( !mouse.mouseLock.drag && !Near( mouse.mouseLock.near, o, REAL_SCALE(mouse.mouseLock.del)  ) ) {
-				mouse.mouseLock.to='';
-				mouse.mouseLock.near = null;
-			}
-		}else {
-			if( Near( o, mouse.CurSecOrigin, REAL_SCALE(10) ) ){
-				mouse.mouseLock.near = mouse.CurSecOrigin;
-				mouse.mouseLock.to += "CurSecOrigin";
-				mouse.mouseLock.del = 30;
-			}
-			if( Near( o, mouse.CurEnds[0], REAL_SCALE(10) ) ){
-				mouse.mouseLock.near = mouse.CurEnds[0];
-				mouse.mouseLock.to += "CurEnds[0]";
-				mouse.mouseLock.del = 30;
-			}
-			if( Near( o, mouse.CurEnds[1], REAL_SCALE(10) ) ){
-				mouse.mouseLock.near = mouse.CurEnds[1];
-				mouse.mouseLock.to += "CurEnds[1]";
-				mouse.mouseLock.del = 30;
-			}
-			if( Near( o, mouse.CurSlope, REAL_SCALE(10) ) ){
-				mouse.mouseLock.near = mouse.CurSlope;
-				mouse.mouseLock.to += "CurSlope";
-				mouse.mouseLock.del = 30;
-			}
-			if( Near( o, mouse.CurOrigin, REAL_SCALE(10) ) ){
-				mouse.mouseLock.near = mouse.CurOrigin;
-				mouse.mouseLock.to += "CurOrigin";
-				mouse.mouseLock.del = 30;
-			}
+		const lock = mouse.mouseLock;
+		if(lock.releasedAt) {
+			if(Near(lock.releasedAt,o,REAL_SCALE(10))) return;
+			lock.releasedAt = null;
 		}
+		if( lock.near ) {
+			refreshHandle();
+			if( lock.near ) {
+				// Measure deliberate pointer travel, not motion of the remote handle.
+				// A held drag never releases; mouse-up resets the travel anchor.
+				if(!lock.drag && lock.anchor && Math.hypot(o.x-lock.anchor.x,o.y-lock.anchor.y)>REAL_SCALE(30)) {
+					releaseHandle();lock.releasedAt=new Vector().set(o);
+				}
+				return;
+			}
+			lock.near = null; lock.to = ''; lock.anchor = null;
+			lock.wallId = lock.sectorId = undefined;
+		}
+		const candidates = [];
+		const radius = REAL_SCALE(10);
+		function add(point,to,wall,sector) {
+			if(!point) return;
+			const distance = (point.x-o.x)**2+(point.y-o.y)**2;
+			if(distance <= radius*radius) candidates.push({point,to,wall,sector,distance});
+		}
+		add(mouse.CurSector?.origin,'CurSecOrigin',null,mouse.CurSector);
+		add(mouse.CurWall?.line.r.o,'CurOrigin',mouse.CurWall,mouse.CurWall?.sector);
+		if(editorState.lockLineOrigin) add(mouse.CurWall?.to,'CurSlope',mouse.CurWall,mouse.CurWall?.sector);
+		else if(mouse.CurWall) {
+			const wall = mouse.CurWall;
+			add(wall.from,'CurEnds[0]',wall,wall.sector);
+			add(wall.to,'CurEnds[1]',wall,wall.sector);
+		}
+		// Only the selected wall supplies endpoints; proximity does not change ownership.
+		candidates.sort((a,b)=>Math.abs(a.distance-b.distance)>1e-10 ? a.distance-b.distance
+			: Number(b.wall === mouse.CurWall)-Number(a.wall === mouse.CurWall)
+			|| (a.wall?.id ?? -1)-(b.wall?.id ?? -1) || a.to.localeCompare(b.to));
+		const selected = candidates[0];
+		if(!selected) return;
+		lock.near = selected.point; lock.to = selected.to;
+		lock.anchor = new Vector().set(o); lock.del = 30;
+		lock.wallId = selected.wall?.id; lock.sectorId = selected.sector?.id;
+		if(selected.wall) { mouse.CurWall = selected.wall; mouse.CurWalls = [selected.wall]; }
+		mouse.CurSector = selected.sector;
+		mouse.CurSectors = selected.sector ? [selected.sector] : [];
 	}
+
 	, drawNear(o,n) {
 		if( mouse.mouseLock && mouse.mouseLock.near ){
 			tmp.sub( o, mouse.mouseLock.near );
@@ -307,7 +332,7 @@ classes.setDrawLine(DrawLine);
 
 
 function canvasRedraw() {
-
+	refreshHandle();
 
 	const ctx = l.worldCtx
 
@@ -315,22 +340,20 @@ function canvasRedraw() {
 	DrawDisplayGrid();
 //	ctx.
 
-	mouse.drawNear(mouse.rpos);
 
 	mouse.CurSecOrigin = null;
 	for( let sector of l.world.sectors ){
+		if( !sector ) continue;
 		const o = sector.origin;
 		if( sector === mouse.CurSector ) {
 			mouse.CurSecOrigin = o;
 
 			ctx.font = "bold 30px serif";
-			ctx.fillText( ""+mouse.mouseLock.to, DISPLAY_X( o.x ), DISPLAY_Y(o.y)-20 );
 			//ctx.fillText( ""+(mouse.CurWall && mouse.CurWall.id) + (mouse.CurWall && mouse.CurWall.line.id), DISPLAY_X( o.x ), DISPLAY_Y(o.y)-0 );
 			triangle( o.x, o.y, ( mouse.mouseLock.near === mouse.CurSecOrigin )?selectedHotSpot:  selectedSectorStroke );
 		}
 		else {
 			ctx.font = "30px serif";
-			ctx.fillText( ""+mouse.mouseLock.to,  DISPLAY_X( o.x ), DISPLAY_Y(o.y)-20 );
 			triangle( o.x, o.y,( mouse.mouseLock.near === mouse.CurSecOrigin )?selectedHotSpot: unselectedSectorStroke );
 		}
 
@@ -399,7 +422,7 @@ function canvasRedraw() {
 			if( check === mouse.CurWall ) {
 
 				mouse.CurOrigin = check.line.r.o;
-				mouse.CurSlope = check.line.to;
+				mouse.CurSlope = check.line.ptTo;
 				mouse.CurEnds[0] = check.from;
 				mouse.CurEnds[1] = check.to;
 				if( editorState.lockLineOrigin ){
@@ -424,185 +447,24 @@ function canvasRedraw() {
 
 	}
 
-	function DrawDisplayGrid( )
-	{
-		const GridXUnits = 1; // unit step between lines
-		const GridXSets = 10; // bold dividing lines
-		const GridYUnits = 1;
-		const GridYSets = 10;
-		let x, y;
-		//maxx, maxy, miny,, incx, incy, delx, dely, minx
-		//let start= Date.now();
-
-		let DrawSubLines, DrawSetLines;
-		// , drawn
-		let units, set;
-		let rescale = 1.0;
-		let drawnSet = false, drawnUnit = false;
-		do
-		{
-			if( DISPLAY_SCALE( (GridXUnits*rescale) ) > 50 ){
-				rescale /= GridXSets;
-				DrawSubLines = false; 
-				continue;
-			}
-			DrawSubLines = DrawSetLines = true;
-			units = (GridXUnits*rescale);// * display->scale;
-			if( DISPLAY_SCALE( units ) < 5 )
-				DrawSubLines = false;
-			set = (( GridXUnits * GridXSets*rescale ));// * display->scale;
-			if( DISPLAY_SCALE( set ) < 5 )
-				DrawSetLines = false;
-			if( !DrawSubLines )
-				rescale *= GridXSets;
-		} while( !DrawSubLines );
-		
-			
-		for( x = 0; x < l.w; x++ )
-		{
-			let real = REAL_X(  x );
-			let nextreal = REAL_X(  x+1 );
-			let setdraw, unitdraw;
-			if( real > 0 )
-			{
-				setdraw = ( Math.floor(nextreal/set)==Math.floor(real/set));
-				unitdraw = ( Math.floor(nextreal/units)==Math.floor(real/units) );
-				//Log7( "test: %d %d %d %g %g %d %d", setdraw, unitdraw, x, nextreal, units, (int)(nextreal/units), (int)(real/units) );
-			}
-			else
-			{
-				setdraw = ( Math.floor(nextreal/set)!=Math.floor(real/set) );
-				unitdraw = ( Math.floor(nextreal/units)!=Math.floor(real/units) );
-				//Log7( "test: %d %d %d %g %g %d %d", setdraw, unitdraw, x, nextreal, units, (int)(nextreal/units), (int)(real/units) );
-			}
-
-			if( !setdraw )
-				drawnSet = false;
-			if( !unitdraw )
-				drawnUnit = false;
-
-			if( (real <= 0) && (nextreal >= 0) )
-			{
+	function DrawDisplayGrid() {
+		const step = gridSpacing(l.scale);
+		function lines(low,high,display,vertical) {
+			for(let index=Math.ceil(low/step); index<=Math.floor(high/step); index++) {
+				const pixel=display(index*step);
+				ctx.strokeStyle=index===0 ? 'rgba(255,255,255,0.5)'
+					: index%10===0 ? 'rgba(255,255,255,0.375)' : 'rgba(255,255,255,0.1875)';
 				ctx.beginPath();
-				ctx.strokeStyle=( "rgba(255,255,255,0.50)")
-				ctx.moveTo( x, 0 );
-				ctx.lineTo( x, l.h*2 );
+				ctx.moveTo(vertical ? pixel : 0, vertical ? 0 : pixel);
+				ctx.lineTo(vertical ? pixel : l.w, vertical ? l.h : pixel);
 				ctx.stroke();
-				drawnUnit = true;
-				drawnSet = true;
-			}
-			else if( DrawSetLines && setdraw && !drawnSet )
-			{
-				ctx.beginPath();
-				ctx.strokeStyle=( "rgba(255,255,255,0.375)")
-				ctx.moveTo( x, 0 );
-				ctx.lineTo( x, l.h*2 );
-				ctx.stroke();
-				drawnSet = true;
-				drawnUnit = true;
-			}
-			else if( DrawSubLines && unitdraw && !drawnUnit)
-			{
-				ctx.beginPath();
-				ctx.strokeStyle=( "rgba(255,255,255,0.1875)")
-
-				ctx.moveTo( x, 0 );
-				ctx.lineTo( x, l.h*2 );
-				ctx.stroke();
-				drawnUnit = true;
 			}
 		}
-		/*
-		if( dotiming ) 
-		{
-			Log3( "%s(%d): %d Vertical Grid", __FILE__, __LINE__, GetTickCount() - start );
-			start = GetTickCount();
-		}  
-		*/
-		drawnSet = drawnUnit = false;
-		rescale = 1.0;
-		do
-		{
-			if( DISPLAY_SCALE( (GridYUnits*rescale) ) > 50 ) {
-				rescale /= GridYSets;
-				DrawSubLines = false; 
-				continue;
-			}
-			DrawSubLines = DrawSetLines = true;
-			units = (GridYUnits*rescale);// * display->scale;
-			if( DISPLAY_SCALE( units ) < 5 )
-				DrawSubLines = false;
-			set = (( GridYUnits * GridYSets *rescale));// * display->scale;
-			if( DISPLAY_SCALE( set ) < 5 )
-				DrawSetLines = false;
-			if( !DrawSubLines )
-				rescale *= GridYSets;
-		} while( !DrawSubLines );
-
-		for( y = l.h - 1; y >= 0 ; y-- )
-		//for( y = 0; y < display->pImage->height ; y++ )
-		{
-			let real = REAL_Y( y );
-			let nextreal = REAL_Y( y-1 );
-			//RCOORD nextreal = REAL_Y( display, y+1 );
-			let setdraw, unitdraw;
-			if( real > 0 )
-			{
-				setdraw = ( Math.floor(nextreal/set)==(Math.floor(real/set)));
-				unitdraw = ( Math.floor(nextreal/units)==(Math.floor(real/units)) );
-			}
-			else
-			{
-				setdraw = ( (Math.floor(nextreal/set))!=(Math.floor(real/set)) );
-				unitdraw = ( (Math.floor(nextreal/units))!=(Math.floor(real/units)) );
-			}
-			if( !setdraw )
-				drawnSet = false;
-			if( !unitdraw )
-				drawnUnit = false;
-
-			if( (real >= 0) && (nextreal < 0) )
-			{
-				ctx.beginPath();
-				ctx.strokeStyle = "rgba(255,255,255,0.50)";
-
-				ctx.moveTo( 0, y );
-				ctx.lineTo( l.w, y );
-				ctx.stroke();
-				drawnUnit = true;
-				drawnSet = true;
-			}
-			else if( DrawSetLines && setdraw && !drawnSet )
-			{
-				ctx.beginPath();
-				ctx.strokeStyle=( "rgba(255,255,255,0.375)")
-
-				ctx.moveTo( 0, y );
-				ctx.lineTo( l.w, y );
-				ctx.stroke();
-				drawnSet = true;
-				drawnUnit = true;
-			}
-			else if( DrawSubLines && unitdraw && !drawnUnit)
-			{
-				ctx.beginPath();
-				ctx.strokeStyle=( "rgba(255,255,255,0.1875)")
-
-				ctx.moveTo( 0, y );
-				ctx.lineTo( l.w, y );
-				ctx.stroke();
-				drawnUnit = true;
-			}
-		}
-		/*
-		if( dotiming )
-		{
-			Log3( "%s(%d): %d Horizontal Grid", __FILE__, __LINE__, GetTickCount() - start );
-			start = GetTickCount();
-		}
-		*/
+		lines(REAL_X(0),REAL_X(l.w),DISPLAY_X,true);
+		lines(REAL_Y(0),REAL_Y(l.h),DISPLAY_Y,false);
 	}
 
+	mouse.drawNear(mouse.rpos);
 	drawCursor();
 
 	// slope
@@ -632,52 +494,100 @@ function canvasRedraw() {
 
 }
 
-function drawCursor() {
-	//if(document.pointerLockElement === l.canvas ||
-	//	document.mozPointerLockElement === l.canvas) {
-			const near = mouse.mouseLock.near;
-			if( near ){
-
-				l.worldCtx.drawImage( l.cursor, DISPLAY_X(near.x)-l.cursorSpot.x, DISPLAY_Y(near.y)-l.cursorSpot.y );
-			}
-			else
-		  //console.log('The pointer lock status is now locked');
-		  		l.worldCtx.drawImage( l.cursor, mouse.pos.x, mouse.pos.y );
-	  //} else {
-		  //console.log('The pointer lock status is now unlocked');
-	  //}
+function releaseHandle() {
+	const lock = mouse.mouseLock;
+	if(lock.drag) l.ws.send('{op:endDrag}');
+	lock.near = null; lock.to = ''; lock.drag = false;
+	lock.anchor = null; lock.wallId = lock.sectorId = undefined;
+	lock.releasedAt = new Vector().set(mouse.rpos);
 }
 
-
-function setupMenu() {
-	const menu = popups.createMenu();
-	menu.addItem( "Merge Walls", ()=>option(1) );
-	menu.addItem( "Break Wall", ()=>option(2) );
-	menu.separate();
-	menu.addItem( "More Options?", ()=>option(3) );
-	const childMenu = menu.addMenu( "Sub Menu..." );
-	childMenu.addItem( "..." );
-	menu.addItem( "option 4", ()=>option(4) );
-	function option(n) {
-		
-		console.log( "trigggered option?", n );
+function refreshHandle() {
+	const lock = mouse.mouseLock;
+	if( !lock.near ) return;
+	const wall = lock.wallId === undefined ? mouse.CurWall : l.world.walls[lock.wallId];
+	const sector = lock.sectorId === undefined ? mouse.CurSector : l.world.sectors[lock.sectorId];
+	lock.near = lock.to === 'CurSecOrigin' ? sector?.origin
+		: lock.to === 'CurOrigin' ? wall?.line.r.o
+		: lock.to === 'CurEnds[0]' ? wall?.from
+		: (lock.to === 'CurEnds[1]' || lock.to === 'CurSlope') ? wall?.to : null;
+	if( !lock.near ) { lock.drag = false; lock.to = ''; lock.wallId = lock.sectorId = undefined; }
+	else {
+		if(wall && lock.to !== 'CurSecOrigin') { mouse.CurWall = wall; mouse.CurWalls = [wall]; }
+		mouse.CurSector = sector; mouse.CurSectors = sector ? [sector] : [];
 	}
-	return menu
+}
+
+function drawCursor() {
+	refreshHandle();
+	const near = mouse.mouseLock.near;
+	const x = near ? DISPLAY_X(near.x) : mouse.pos.x;
+	const y = near ? DISPLAY_Y(near.y) : mouse.pos.y;
+	if( l.cursor instanceof HTMLImageElement && l.cursor.complete )
+		l.worldCtx.drawImage(l.cursor, x-l.cursorSpot.x, y-l.cursorSpot.y);
+	if( mouse.mark ) {
+		const ctx = l.worldCtx;
+		ctx.save(); ctx.strokeStyle = '#ffcc00'; ctx.lineWidth = 2;
+		ctx.beginPath();
+		ctx.moveTo(DISPLAY_X(mouse.mark.start.x), DISPLAY_Y(mouse.mark.start.y));
+		ctx.lineTo(DISPLAY_X(mouse.mark.end.x), DISPLAY_Y(mouse.mark.end.y)); ctx.stroke();
+		for( const wall of mouse.mark.walls ) {
+			ctx.beginPath(); ctx.moveTo(DISPLAY_X(wall.from.x), DISPLAY_Y(wall.from.y));
+			ctx.lineTo(DISPLAY_X(wall.to.x), DISPLAY_Y(wall.to.y)); ctx.stroke();
+		}
+		ctx.restore();
+	}
+}
+
+let markingMenu = null;
+function setupMenu(mark) {
+	const menu = markingMenu ||= popups.createMenu();
+	menu.hide();
+	menu.reset();
+	const walls = mark.walls;
+	if( mark.sector ) menu.addItem('Delete Sector', () => {
+		l.ws.send(JSOX.stringify({op:'deleteSector',id:mark.sector.id}));
+		mouse.mark = null; canvasRedraw();
+	});
+	else if( walls.length === 2 && !walls[0].into && !walls[1].into && walls[0].sector !== walls[1].sector )
+		menu.addItem('Merge Walls (second onto first)', () => {
+			l.ws.send(JSOX.stringify({op:'mergeWalls', first:walls[0].id, second:walls[1].id}));
+			mouse.mark = null; canvasRedraw();
+		});
+	else if( walls.length === 1 ) menu.addItem('Break Wall', () => {
+		l.ws.send(JSOX.stringify({op:'splitWall', wall:walls[0].id, start:mark.start, end:mark.end}));
+		mouse.mark = null; canvasRedraw();
+	});
+	else menu.addItem('Mark two unjoined walls in different sectors to merge', () => {});
+	if( !mark.sector && walls.length === 1 && walls[0].into ) menu.addItem('Peel Walls', () => {
+		l.ws.send(JSOX.stringify({op:'peelWall',id:walls[0].id}));
+		mouse.mark = null; canvasRedraw();
+	});
+	menu.addItem('Clear mark', () => { mouse.mark = null; canvasRedraw(); });
+	return menu;
 }
 
 function setupWorld( world ) {
+	l.bots?.dispose(); l.bots=null;
+	l.portal?.dispose(); l.portal=null;
+	l.visibility?.dispose(); l.visibility=null;
 	const editor = new popups.create( "World Editor", app );
 	const canvas = l.canvas = document.createElement( "canvas" );
-	const popup = setupMenu();
+
 	
 	editor.appendChild( canvas );
 	
-	canvas.requestPointerLock = canvas.requestPointerLock ||
-                            canvas.mozRequestPointerLock;
+	canvas.style.cursor = 'default';
+	canvas.title = 'Move the pointer 30 pixels to release a soft lock, or press Escape. Held drags stay attached.';
+	function canvasPoint(evt) {
+		const rect = canvas.getBoundingClientRect();
+		return { x:(evt.clientX-rect.left)*canvas.width/rect.width,
+			y:(evt.clientY-rect.top)*canvas.height/rect.height };
+	}
 	editor.divContent.style.position = "relative";
-	canvas.requestPointerLock();
+	// Absolute mouse coordinates are used throughout this editor.
 
-	l.world = world;
+	l.world = world.restoreSectorOwners();
 
 	canvas.addEventListener( "wheel", (evt)=>{
 		evt.preventDefault();
@@ -707,18 +617,25 @@ function setupWorld( world ) {
 	canvas.addEventListener( "mousedown", (evt)=>{
 		evt.preventDefault();
 		evt.stopPropagation();
+		markingMenu?.hide();
 		if( (evt.buttons & 2)  || ( (evt.buttons & 1) && editorState.commandClick/*event.metaKey*/ ) ) {
 			evt.stopPropagation();
-			popup.show( null, evt.clientX, evt.clientY );
+			const {x,y} = canvasPoint(evt);
+			mouse.pos.x = x; mouse.pos.y = y;
+			const start = new Vector(REAL_X(x), REAL_Y(y));
+			const sector = l.world.sectors.find(s=>s && Near(s.origin,start,REAL_SCALE(10)));
+			mouse.mark = {start, end:new Vector().set(start), walls:[], active:true,sector};
+			mouse.drag = mouse.mouseLock.drag = false;
+			canvasRedraw();
 		} else {
-			var rect = canvas.getBoundingClientRect();
-			const x = evt.clientX - rect.left;
-			const y = evt.clientY - rect.top;
+			const {x,y} = canvasPoint(evt);
+			mouse.mark = null;
 			mouse.pos.x = x;
 			mouse.pos.y = y;
 			mouse.rpos.x = REAL_X(x);
 			mouse.rpos.y = REAL_Y(y);
-			if( mouse.mouseLock.near ){
+			if(evt.shiftKey) cs.value=true;
+			if( mouse.mouseLock.near && !editorState.lockDrag ){
 				mouse.mouseLock.drag = true;
 			}else
 				mouse.drag = true;
@@ -730,52 +647,29 @@ function setupWorld( world ) {
 	}
 
 
-	function  updateWall(pNewWall) {
-		if( mouse.CurWall != pNewWall ) {
-			// curwall from
-			if( mouse.CurEnds[0] )
-				if( mouse.mouseLock.to == "CurEnds[0]" ){
-					if( mouse.CurEnds[0].equals( pNewWall.to ) ) {
-						mouse.mouseLock.near = pNewWall.to;
-						mouse.mouseLock.to = "CurEnds[1]";
-					}
-					if( mouse.CurEnds[0].equals( pNewWall.from ) ) {
-						mouse.mouseLock.near = pNewWall.from;
-						//mouse.mouseLock.to = "CurEnds[0]";
-					}
-				}
-		
-			if( mouse.CurEnds[1] )
-				if( mouse.mouseLock.to == "CurEnds[1]" ){
-					if( mouse.CurEnds[1].equals( pNewWall.to ) ) {
-						mouse.mouseLock.near = pNewWall.to;
-						//mouse.mouseLock.to = "CurEnds[1]";
-					}
-					if( mouse.CurEnds[1].equals( pNewWall.from ) ) {
-						mouse.mouseLock.near = pNewWall.from;
-						mouse.mouseLock.to = "CurEnds[0]";
-					}
-				}
-				mouse.CurWall = pNewWall;
-				mouse.CurWalls.push( pNewWall );
-		}
-
+	function updateWall(pNewWall) {
+		if(mouse.mouseLock.near) return;
+		mouse.CurWall = pNewWall;
+		mouse.CurWalls = [pNewWall];
 	}
 
 
 	canvas.addEventListener( "mousemove", (evt)=>{
-		var rect = canvas.getBoundingClientRect();
-		const x = evt.clientX - rect.left;
-		const y = evt.clientY - rect.top;
+		const {x,y} = canvasPoint(evt);
+		if( mouse.mark?.active ) {
+			mouse.pos.x = x; mouse.pos.y = y;
+			mouse.mark.end.set(new Vector(REAL_X(x), REAL_Y(y)));
+			mouse.mark.walls = l.world.findWallsAlong(mouse.mark.start, mouse.mark.end);
+			if( !Near(mouse.mark.start,mouse.mark.end,REAL_SCALE(5)) ) mouse.mark.sector = null;
+			canvasRedraw(); return;
+		}
 
 		const delx = x - mouse.pos.x;
 		const dely = y - mouse.pos.y ;
 		let o = new Vector( REAL_X(x), REAL_Y(y), 0 );
 		let del = new Vector( REAL_SCALE(delx), REAL_SCALE(dely) );
-		mouse.isNear(o,del);
-		canvasRedraw();
-		//console.log( "Del:", del, delx, dely );
-		DrawLine( del, o,-1.0,1.0, "rgb(255,255,255)" );
+		if(!mouse.drag) mouse.isNear(o,del);
+
 
 		if( delx > 0 )
 			mouse.delxaccum ++;
@@ -805,38 +699,14 @@ function setupWorld( world ) {
 				}
 			// initial offset of newly created wall is realtive to My scale...
 			console.log( "Sending a type of move...", t, mouse.CurWall?mouse.CurWall.id:-1);
-			l.ws.send( `{op:move,t:${t},id:${mouse.CurSector&&mouse.CurSector.id},wid:${mouse.CurWall?mouse.CurWall.id:-1},scale:${l.scale},lockCreate:${editorState.lockCreate},lockSlope:${editorState.lockSlope},lockLineOrigin:${editorState.lockLineOrigin},x:${rx},y:${ry}}`)
+			l.ws.send( `{op:move,t:${t},id:${mouse.CurSector&&mouse.CurSector.id},wid:${mouse.CurWall?mouse.CurWall.id:-1},scale:${l.scale},lockCreate:${editorState.lockCreate},lockSlope:${editorState.lockSlope},gridLock:${editorState.gridLock},lockLineOrigin:${editorState.lockLineOrigin},x:${rx},y:${ry}}`)
 		}
 
-		else {
+		else if( !mouse.mouseLock.near && !mouse.drag ) {
 			if( !(  mouse.flags.bMarkingMerge 
 				|| mouse.flags.bSelect
 				|| mouse.flags.bLocked ) )
 		  {
-			  function LockTo(what,extratest, boolvar)	{
-				  if( what )
-					if( (x > (what.x - 4 )) && 
-						(x < (what.x + 4 )) &&		 
-						(y > (what.y - 4 )) &&		 
-						(y < (what.y + 4 )) &&		 
-						extratest )									 
-					{														
-						mouse.flags[boolvar] = true;			 
-						mouse.flags.bLocked = true;			 
-						mouse.pos.x = what.x; 
-						mouse.pos.y = what.y;						 
-						//SetFrameMousePosition( pc, x, y );
-						return true;
-					}
-					return false;
-				}
-			  if(!( LockTo( mouse.CurSecOrigin, true, 'bSectorOrigin' )
-			  	||LockTo( mouse.CurOrigin, true, 'bOrigin' )
-			    ||LockTo( mouse.CurSlope, editorState.lockLineOrigin, 'bSlope' )
-			    ||LockTo( mouse.CurEnds[0], !editorState.lockLineOrigin,'CurEnds[0]' )
-			    ||LockTo( mouse.CurEnds[1], !editorState.lockLineOrigin,'CurEnds[1]' )
-			  ))
-
 			  if( !mouse.flags.bNormalMode )
 			  {
 				let pNewWall;
@@ -924,34 +794,62 @@ function setupWorld( world ) {
 		mouse.pos.y = y;//mouse.y + (y-mouse.y)/2;
 		mouse.rpos.x = REAL_X(x);
 		mouse.rpos.y = REAL_Y(y);
+		canvasRedraw();
 	})
-	canvas.addEventListener( "mouseup", (evt)=>{
+	function endDrag(evt) {
+		if( l.canvas !== canvas ) return;
+		if( mouse.mark?.active ) {
+			if( evt?.type === 'mouseup' ) {
+				const {x,y} = canvasPoint(evt);
+				mouse.mark.end.set(new Vector(REAL_X(x), REAL_Y(y)));
+				mouse.mark.walls = l.world.findWallsAlong(mouse.mark.start, mouse.mark.end);
+				mouse.mark.active = false;
+				const mark = mouse.mark;
+				// Open after the release click, so native popover light-dismiss
+				// does not immediately close the menu that this gesture opened.
+				setTimeout(() => {
+					if( mouse.mark === mark && l.canvas === canvas )
+						setupMenu(mark).show(evt.clientX, evt.clientY);
+				}, 0);
+			} else mouse.mark = null;
+			canvasRedraw();
+		}
+		if( mouse.mouseLock.drag ) {
+			l.ws.send( '{op:endDrag}' );
+			mouse.mouseLock.anchor = new Vector().set(mouse.rpos);
+		}
 		mouse.drag = false;
 		mouse.mouseLock.drag = false;
-	})
+	}
+	window.addEventListener( "mouseup", endDrag );
 
-	document.body.addEventListener( "keydown", (evt)=>{
-		console.log( "key:", evt );
-		cs.value =  evt.shiftKey;
-		lo.value =  evt.ctrlKey;
-		cmd.value = evt.metaKey
 
-		if( evt.code === "Tab" ) {
+	function keyMode(evt) {
+		if( l.canvas !== canvas ) return;
+		const down = evt.type === 'keydown';
+		// Capture modifiers before a viewer or input consumes keyboard events.
+		if(evt.key==='Shift'){cs.value=down;return;}
+		if(evt.key==='Control'){lo.value=down;return;}
+		if(evt.key==='Meta'){cmd.value=down;return;}
+		if(evt.target.closest?.('input:not([type=checkbox]), textarea, [contenteditable=true]') ||
+			evt.composedPath?.().some(node=>node.dataset?.interiorEditor))return;
+		if(evt.key === 'Escape') {
 			evt.preventDefault();
-			ld.value = !ld.value;
+			if(down) { releaseHandle(); mouse.mark = null; markingMenu?.hide(); canvasRedraw(); }
+			return;
 		}
-	})
-	document.body.addEventListener( "keyup", (evt)=>{
-		console.log( "key:", evt );
-		cs.value =  evt.shiftKey;
-		lo.value =  evt.ctrlKey;
-		cmd.value = evt.metaKey
-
-		if( evt.code === "Tab" ) {
+		if( evt.code === 'Tab' ) {
 			evt.preventDefault();
-			//ld.value = !ld.value;
+			if( down && !evt.repeat ) ld.value = !ld.value;
 		}
-	})
+	}
+	document.body.addEventListener('keydown', keyMode,true);
+	document.body.addEventListener('keyup', keyMode,true);
+	window.addEventListener('blur', () => {
+		if( l.canvas !== canvas ) return;
+		endDrag();
+		cs.value = lo.value = cmd.value = false;
+	});
 
 	canvas.addEventListener('contextmenu', function(evt){
 		evt.preventDefault();
@@ -970,17 +868,67 @@ function setupWorld( world ) {
 	toggles.style.position = "absolute";
 	toggles.style.left = 0;
 	toggles.style.top = 0;
-	const cmd = popups.makeCheckbox( toggles, editorState, "commandClick", "⌘");
-	//cmd.on("change",canvasRedraw);
-	const lo = popups.makeCheckbox( toggles, editorState, "lockLineOrigin", "Lock Origin");
-	lo.on("change",canvasRedraw);
-	const cs = popups.makeCheckbox( toggles, editorState, "lockCreate", "Create Sector");
-	cs.on("change",canvasRedraw);
-	const ls = popups.makeCheckbox( toggles, editorState, "lockSlope", "Lock Slopes");
-	ls.on("change",canvasRedraw);
+	function modeCheckbox(field, text) {
+		const label = document.createElement('label');
+		const input = document.createElement('input');
+		input.type = 'checkbox';
+		input.checked = editorState[field];
+		label.append(input, document.createTextNode(text));
+		toggles.appendChild(label);
+		function set(value) {
+			editorState[field] = input.checked = !!value;
 
-	const ld = popups.makeCheckbox( toggles, editorState, "lockDrag", "Lock Drag");
-	//ld.on("change",canvasRedraw);
+			canvasRedraw();
+		}
+		input.addEventListener('change', () => set(input.checked));
+		return { get value() { return editorState[field]; }, set value(value) { set(value); } };
+	}
+	const cmd = modeCheckbox('commandClick', 'Command click (Meta)');
+	const lo = modeCheckbox('lockLineOrigin', 'Lock Origin (Ctrl)');
+	const cs = modeCheckbox('lockCreate', 'Create Sector (Shift)');
+	const ls = modeCheckbox('lockSlope', 'Lock Slopes');
+	modeCheckbox('gridLock', 'Grid Lock');
+	const ld = modeCheckbox('lockDrag', 'Lock Drag (Tab)');
+	const sight=document.createElement('button');
+	let viewerBots=[];
+	const publishBots=bots=>{
+		if(l.canvas!==canvas)return;
+		viewerBots=bots.map((bot,i)=>({id:bot.id || i+1,pose:{...bot.pose},radius:bot.radius || .2,invalid:!!bot.invalid}));
+		l.portal?.updateBots();l.visibility?.updateBots();
+	};
+	const getBots=()=>viewerBots;
+	// Saved bodies are displayable without constructing any Brainboard iframes.
+	botRequest({op:'loadBots',worldName:l.worldName}).then(saved=>{
+		if(l.canvas!==canvas || l.bots?.loaded)return;
+		publishBots(saved.bots.map((bot,i)=>({...bot,id:i+1})));
+	}).catch(error=>{if(l.canvas===canvas)popups.simpleNotice('Bot display',error.message);});
+	sight.textContent='Line of sight';
+	sight.addEventListener('click',()=>{
+		if(l.visibility) {l.visibility.popup.show();return;}
+		l.visibility=new VisibilityViewer({popups,parent:app,getWorld:()=>l.world,getBots,
+			sectorId:mouse.CurSector?.id,onClose:()=>{l.visibility=null;}});
+	});
+	toggles.appendChild(sight);
+	const portal=document.createElement('button');portal.textContent='3D editor / viewer';
+	portal.addEventListener('click',()=>{
+		if(l.portal){l.portal.popup.show();return;}
+		l.portal=new PortalViewer({popups,parent:app,getWorld:()=>l.world,getBots,sectorId:mouse.CurSector?.id,
+			send:message=>l.ws?.send(JSOX.stringify(message)),onClose:()=>{l.portal=null;}});
+	});
+	toggles.appendChild(portal);
+	const bots=document.createElement('button');bots.textContent='Bot lab';
+	bots.addEventListener('click',async()=>{
+		if(l.bots){l.bots.popup.show();return;}
+		bots.disabled=true;
+		try {
+			const world=l.world;
+			const {BotViewer}=await import('./bot-view.mjs');
+			if(l.world!==world)return;
+			l.bots=new BotViewer({popups,parent:app,getWorld:()=>l.world,worldName:l.worldName,sectorId:mouse.CurSector?.id,request:botRequest,onBodies:publishBots,onClose:()=>l.bots=null});
+		}catch(error){popups.simpleNotice('Bot lab',error.message);}
+		finally{bots.disabled=false;}
+	});
+	toggles.appendChild(bots);
 
 
 	editor.appendChild( toggles )
@@ -992,6 +940,9 @@ function setupWorld( world ) {
 
 function dispatchChanges( ) {
 	if( l.refresh ) {
+		l.bots?.updateWorld();
+		l.portal?.updateWorld();
+		l.visibility?.updateWorld();
 		canvasRedraw();
 		//for( let update of l.updates )
 		//	update.on( "flush" );
@@ -1001,14 +952,29 @@ function dispatchChanges( ) {
 }
 
 let selector = null;
+const botRequests=new Map();let botRequestId=0;
+function botRequest(message) {
+	return new Promise((resolve,reject)=>{
+		if(l.ws?.readyState!==1){reject(new Error('Not connected to the world server'));return;}
+		const requestId=++botRequestId;
+		const timer=setTimeout(()=>{botRequests.delete(requestId);reject(new Error('Bot storage request timed out; reopen Bot lab before saving again.'));},15000);
+		botRequests.set(requestId,{resolve,reject,timer});
+		try{l.ws.send({...message,requestId});}catch(error){clearTimeout(timer);botRequests.delete(requestId);reject(error);}
+	});
+}
 function processMessage( msg ) {
-	if( msg.op === "worlds" ) {
+	if(msg.op==='botStorage') {
+		const pending=botRequests.get(msg.requestId);if(!pending)return;
+		botRequests.delete(msg.requestId);clearTimeout(pending.timer);
+		if(msg.error)pending.reject(Object.assign(new Error(msg.error),{code:msg.code}));else pending.resolve(msg.data);
+	} else if( msg.op === "worlds" ) {
 		if( selector ) selector.remove();
 		selector = selectWorld( msg.worlds );
 
 	} else if( msg.op === "error" ) {
+		l.portal?.cancelDrag();
 		popups.simpleNotice( "Error", msg.error, ()=>{
-			selector.show();	
+			selector?.show();
 		});
 	} else if( msg.op === "world" ) {
 		console.log( "SETUP" );
@@ -1017,6 +983,9 @@ function processMessage( msg ) {
 		if( selector ) selector.delWorld( msg.world );
 		// if it is the one open in the editor, it is gone out from under us
 		if( l.worldName && l.worldName === msg.world.name ) {
+			l.bots?.dispose(); l.bots=null;
+			l.portal?.dispose(); l.portal=null;
+			l.visibility?.dispose(); l.visibility=null;
 			if( l.editor ) {
 				l.editor.remove();
 				l.editor = null;
@@ -1028,6 +997,21 @@ function processMessage( msg ) {
 			                   , "'" + msg.world.name + "' was deleted."
 			                   , ()=>{ if( selector ) selector.show(); } );
 		}
+	} else if( msg.op === "worldUpdate" ) {
+		mouse.mark = null;
+		const wallId = mouse.CurWall?.id, sectorId = mouse.CurSector?.id;
+		l.world = msg.world.restoreSectorOwners();
+		markingMenu?.hide();
+		mouse.CurWall = l.world.walls[wallId] || null;
+		mouse.CurSector = l.world.sectors[sectorId] || null;
+		mouse.CurWalls = mouse.CurWall ? [mouse.CurWall] : [];
+		mouse.CurSectors = mouse.CurSector ? [mouse.CurSector] : [];
+		mouse.CurSecOrigin = mouse.CurSector?.r.o;
+		mouse.CurOrigin = mouse.CurWall?.line.r.o;
+		mouse.CurEnds = mouse.CurWall ? [mouse.CurWall.from, mouse.CurWall.to] : [null, null];
+		mouse.CurSlope = mouse.CurWall?.line.ptTo;
+		refreshHandle();
+		l.refresh = true;
 	} else if( msg.op === "newWorld" ) {
 		console.log( "add World Live" );
 		l.editor = selector.addWorld( msg.world );
@@ -1042,8 +1026,9 @@ function processMessage( msg ) {
 	} else if( msg.op === "Sector" ) {
 		l.world.sectors[msg.id].set(msg.data);
 		l.refresh = true;
-	} else if( msg.op === "wall" ) {
-		l.world.walls[msg.id].set(msg.data);
+	} else if( msg.op === "wall" || msg.op === "Wall" || msg.op === "sector" ) {
+		// Typed JSOX revival has already applied these objects to the world pools.
+		l.refresh = true;
 	} else if( msg.op === "create" ) {
 		console.log( "Create is mostly unimplemented:", msg );
 		if( msg.sub === "sector" ) {
@@ -1051,7 +1036,14 @@ function processMessage( msg ) {
 	} else if( msg.op === "use" ) {
 		if( msg.t === "W" ) {
 			mouse.CurWalls.length = 0;
-			mouse.CurWalls.push( l.world.walls[msg.id] );
+			mouse.CurWall = l.world.walls[msg.id];
+			mouse.CurSector = mouse.CurWall.sector;
+			mouse.CurWalls.push( mouse.CurWall );
+			mouse.mouseLock.near = mouse.CurWall.line.r.o;
+			mouse.mouseLock.to = "CurOrigin";
+			mouse.mouseLock.wallId = mouse.CurWall.id;
+			mouse.mouseLock.sectorId = mouse.CurSector?.id;
+			l.refresh = true;
 		}
 	} else if( msg.op === "move" ) {
 		if( msg.t === "S" ) {
