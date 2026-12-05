@@ -2,6 +2,7 @@ import {buildPortalScene,moveCamera,renderPortalFrame,insideVolume,pickInteriorW
 import {WallDrag} from './wall-drag.mjs';
 import {interiorHandles,pickInteriorHandle,HandleDrag} from './interior-handles.mjs';
 import {drawMapBots,renderPortalBots} from './bot-render.mjs';
+import {PortalGPU} from './portal-gpu.mjs';
 
 export class PortalViewer {
   constructor({popups,parent,getWorld,sectorId,send,onClose,getBots=()=>[]}) {
@@ -35,7 +36,7 @@ export class PortalViewer {
     this.followFloor=document.createElement('input');this.followFloor.type='checkbox';this.followFloor.checked=true;
     controls.append(label('Sector',this.sectors),label('Floor',this.floor),label('Ceiling',this.ceiling),this.apply,label('Follow floor',this.followFloor),place,level,close);
     this.resolution=document.createElement('select');this.resolution.setAttribute('aria-label','3D rendering resolution');
-    for(const [value,text] of [[320,'Fast (320 × 200)'],[640,'Full (640 × 400)']]){const option=document.createElement('option');option.value=value;option.textContent=text;this.resolution.append(option);}
+    for(const [value,text] of [['gpu','GPU (640 × 400)'],[640,'CPU (640 × 400)'],[320,'CPU fast (320 × 200)']]){const option=document.createElement('option');option.value=value;option.textContent=text;this.resolution.append(option);}
     this.resolution.onchange=()=>{this.baseFrame=null;this.draw();};controls.append(label('Rendering',this.resolution));
     content.append(controls);
     const edits=document.createElement('div');edits.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px';
@@ -52,6 +53,8 @@ export class PortalViewer {
     this.canvas.style.cssText='display:block;width:min(960px,85vw,104vh);height:auto;touch-action:none;cursor:crosshair';
     content.append(this.canvas);this.ctx=this.canvas.getContext('2d');
     this.renderCanvas=document.createElement('canvas');this.renderCtx=this.renderCanvas.getContext('2d');
+    this.gpuCanvas=document.createElement('canvas');this.gpuCanvas.width=640;this.gpuCanvas.height=400;
+    try{this.gpu=new PortalGPU(this.gpuCanvas);}catch(error){this.gpuError=error.message || 'WebGL 2 unavailable';}
     this.status=document.createElement('div');this.status.setAttribute('role','status');this.status.style.cssText='margin-top:8px;max-width:960px';content.append(this.status);
     this.sectors.onchange=()=>{this.fields();if(this.placing)this.draw();};
     this.updateWorld();
@@ -210,9 +213,15 @@ export class PortalViewer {
       drawMapBots(ctx,this.getBots(),p=>({x:(p.x+this.offset.x)/this.scale,y:(p.y+this.offset.y)/this.scale}),this.scale);
       this.status.textContent=this.scene.sectors.size ? 'Choose a sector and click inside it to enter. The height controls edit the selected sector.' : 'This world has no sectors.';
     } else {
-      const width=Number(this.resolution.value),height=width*5/8;
-      const key=[width,this.camera.x,this.camera.y,this.camera.z,this.camera.sectorId,this.yaw,this.look,this.selected?.lineId].join(':');
       const options={yaw:this.yaw,look:this.look,selectedLineId:this.selected?.lineId};
+      let gpuFrame=false;
+      if(this.resolution.value==='gpu' && this.gpu) {
+        try{this.gpu.render(this.scene,this.camera,{...options,bots:this.getBots()});ctx.drawImage(this.gpuCanvas,0,0,640,400);gpuFrame=true;this.gpuError=null;}
+        catch(error){this.gpuError=error.message;}
+      }
+      if(!gpuFrame) {
+      const width=Number(this.resolution.value) || 640,height=width*5/8;
+      const key=[width,this.camera.x,this.camera.y,this.camera.z,this.camera.sectorId,this.yaw,this.look,this.selected?.lineId].join(':');
       if(!this.baseFrame || this.frameKey!==key) {
         if(this.renderCanvas.width!==width){this.renderCanvas.width=width;this.renderCanvas.height=height;}
         this.frameImage=this.renderCtx.createImageData(width,height);
@@ -222,6 +231,7 @@ export class PortalViewer {
       }else this.frameImage.data.set(this.baseFrame);
       renderPortalBots(this.scene,this.camera,this.frameImage.data,width,height,{...options,bots:this.getBots()});
       this.renderCtx.putImageData(this.frameImage,0,0);ctx.imageSmoothingEnabled=false;ctx.drawImage(this.renderCanvas,0,0,640,400);
+      }
       if(this.showHandles.checked) {
         const handles=interiorHandles(this.scene,this.camera,this.selected,{yaw:this.yaw,look:this.look});
         ctx.strokeStyle='#5ff4f2';ctx.fillStyle='#092f3d';ctx.lineWidth=2;
@@ -229,9 +239,9 @@ export class PortalViewer {
         for(const p of handles.points){ctx.beginPath();ctx.arc(p.screen.x,p.screen.y,5,0,Math.PI*2);ctx.fill();ctx.stroke();}
       }
       ctx.strokeStyle='#ffffff99';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(315,200);ctx.lineTo(325,200);ctx.moveTo(320,195);ctx.lineTo(320,205);ctx.stroke();
-      this.status.textContent=`In sector ${this.camera.sectorId} · elevation ${this.camera.z.toFixed(2)} · ${this.followFloor.checked?'following floor':'free flight'} · WASD move · Q/E rise/lower · right-drag to look · Esc ${this.selected?'deselects wall':'places viewer'}`;
+      this.status.textContent=`${gpuFrame?'GPU':this.resolution.value==='gpu'?'CPU fallback ('+this.gpuError+')':'CPU'} · In sector ${this.camera.sectorId} · elevation ${this.camera.z.toFixed(2)} · ${this.followFloor.checked?'following floor':'free flight'} · WASD move · Q/E rise/lower · right-drag to look · Esc ${this.selected?'deselects wall':'places viewer'}`;
     }
   }
   updateBots(){if(!this.botFrame && !this.disposed)this.botFrame=requestAnimationFrame(()=>{this.botFrame=0;if(!this.frame)this.draw();});}
-  dispose(){this.disposed=true;this.keys.clear();this.cancelDrag();cancelAnimationFrame(this.frame);cancelAnimationFrame(this.botFrame);window.removeEventListener('blur',this.windowBlur);this.popup.remove();}
+  dispose(){this.disposed=true;this.keys.clear();this.cancelDrag();cancelAnimationFrame(this.frame);cancelAnimationFrame(this.botFrame);this.gpu?.dispose();window.removeEventListener('blur',this.windowBlur);this.popup.remove();}
 }

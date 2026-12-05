@@ -1,4 +1,5 @@
 import {tracePlaneRay} from './portal3d.mjs';
+import {bodySectors} from './portal-mesh.mjs';
 
 const colors=[[112,229,207],[255,191,105],[172,184,255],[243,153,200],[184,239,131]];
 export function botColor(bot){return colors[((bot.id || 1)-1)%colors.length];}
@@ -43,6 +44,7 @@ export function renderPortalBots(scene,camera,pixels,width,height,{bots=[],yaw=0
   if(!bots.length)return;
   const focal=width/(2*Math.tan(fov/2)),horizon=height/2+look*height,cos=Math.cos(yaw),sin=Math.sin(yaw);
   const bodies=bots.filter(b=>!b.invalid && scene.sectors.has(b.pose.sectorId));
+  const membership=new Map(bodies.map(bot=>[bot,bodySectors(scene,bot)]));
   const trace={};
   for(let x=0;x<width;x++) {
     const across=(x+.5-width/2)/focal,d={x:cos-sin*across,y:sin+cos*across,z:0};
@@ -54,7 +56,7 @@ export function renderPortalBots(scene,camera,pixels,width,height,{bots=[],yaw=0
       for(const {bot,interval} of candidates) {
         const distance=bodyRayHit(camera,d.z,interval);if(distance===null || distance>=nearest)continue;
         const hit=tracePlaneRay(scene,camera,d,{maxDistance:distance,out:trace});
-        if(hit?.kind==='travel' && hit.sectorId===bot.pose.sectorId){nearest=distance;chosen=bot;}
+        if(hit?.kind==='travel' && membership.get(bot).has(hit.sectorId)){nearest=distance;chosen=bot;}
       }
       if(!chosen)continue;
       const z=camera.z+d.z*nearest,s=scene.sectors.get(chosen.pose.sectorId),top=Math.min(s.ceiling,s.floor+.7);
