@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {JSOX} from '../node_modules/jsox/lib/jsox.mjs';
 import {encodeWorld} from '../server/world-codec.mjs';
-import {validateVolumes} from '../flatland_client/wall-planes.mjs';
+import {validateVolumes,wallPlane} from '../flatland_client/wall-planes.mjs';
 const [mode,name,scenario]=process.argv.slice(2);
 if(!['prepare','remove'].includes(mode) || !name?.startsWith('Interior verification '))throw new Error('Usage: check-interior-live.mjs prepare|remove "Interior verification <unique suffix>"');
 const log=console.log;console.log=()=>{};
@@ -41,6 +41,19 @@ try {
     // An unchanged operation broadcasts the authoritative state for comparison.
     ({world}=await request({op:'editWall3D',wid:3,lineId,push:0},'worldUpdate'));
     assert.equal(encodeWorld(world),before);
+    if(scenario==='rotate') {
+      const line=world.walls[3].line,plane=wallPlane(line),pivotZ=1.5;
+      const pivotX=line.r.o.x+plane.n.x*plane.k*pivotZ,pivotY=line.r.o.y+plane.n.y*plane.k*pivotZ;
+      for(const rotate of [7,-3,-4]) {
+        ({world}=await request({op:'editWall3D',wid:3,lineId,rotate,pivotX,pivotY,pivotZ},'worldUpdate'));
+        world.restoreSectorOwners();validateVolumes(world);
+        const p=wallPlane(world.walls[3].line);
+        assert.ok(Math.abs(p.k-plane.k)<1e-8);
+        assert.ok(Math.abs(p.n.x*pivotX+p.n.y*pivotY-p.c-p.k*pivotZ)<1e-8);
+        assert.equal(world.walls[3].line,world.walls[3].into.line);
+      }
+      log('Live rotation, fixed vertical pivot, preserved lean and joined-wall broadcasts passed.');
+    }
     if(scenario==='handles') {
       for(const command of [
         {kind:'corner',end:false,level:'ceiling',dx:.2,dy:.1},

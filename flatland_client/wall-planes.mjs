@@ -71,6 +71,46 @@ export function shiftPlane(world,selected,shift) {
   }
 }
 
+// Rotate about a vertical world-space axis. Shared topology supplies one
+// endpoint per junction, including virtual splits in the same supporting
+// plane. Neighbours reshape to meet those endpoints; no disconnected room
+// is selected merely because its coordinates coincide.
+export function rotatePlane(world,selected,angle,pivot) {
+  const groups=junctions(world),plane=wallPlane(selected),moving=new Set([selected]);
+  let changed;
+  do {
+    changed=false;
+    for(const group of groups)if(group.lines.some(line=>moving.has(line)))for(const line of group.lines) {
+      const p=wallPlane(line),alignment=dot(p.n,plane.n);
+      if(!moving.has(line) && Math.abs(Math.abs(alignment)-1)<1e-9 &&
+        Math.abs(p.c-alignment*plane.c)<1e-7 && Math.abs(p.k-alignment*plane.k)<1e-9) {
+        moving.add(line);changed=true;
+      }
+    }
+  }while(changed);
+  const fixed=[...moving].map(line=>({line,value:wallPlane(line).k}));
+  const endpoints=new Map(),c=Math.cos(angle),s=Math.sin(angle);
+  for(const group of groups) {
+    const [wall,end]=group.members[0],point=end?wall.to:wall.from;
+    const x=point.x-pivot.x,y=point.y-pivot.y;
+    const p=group.lines.some(line=>moving.has(line))?
+      {x:pivot.x+c*x-s*y,y:pivot.y+s*x+c*y}:{x:point.x,y:point.y};
+    for(const [wall,end] of group.members) {
+      let ends=endpoints.get(wall.line);if(!ends)endpoints.set(wall.line,ends=[]);
+      ends[end?1:0]=p;
+    }
+  }
+  for(const [line,[a,b]] of endpoints) {
+    const span=line.to-line.from;
+    if(!span)throw new Error('The edit would collapse a wall.');
+    line.r.n.x=(b.x-a.x)/span;line.r.n.y=(b.y-a.y)/span;
+    line.r.o.x=a.x-line.r.n.x*line.from;line.r.o.y=a.y-line.r.n.y*line.from;
+  }
+  // Yaw preserves the selected planes' inclination. Existing leaning
+  // neighbours may need their slopes reconciled at multi-wall junctions.
+  solveTilts(world,null,0,fixed);
+}
+
 // Project the old slopes onto the junction constraints, with the selected
 // plane fixed to the requested tilt. Redundant rows are removed by orthogonal
 // projection. Two-wall corners need no propagation; multi-sector vertices do.

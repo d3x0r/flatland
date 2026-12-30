@@ -1,10 +1,15 @@
 import {encodeWorld,decodeWorld} from './world-codec.mjs';
-import {wallPlane,shiftPlane,solveTilts,validateVolumes,planeGeometry,junctions} from '../flatland_client/wall-planes.mjs';
+import {wallPlane,shiftPlane,rotatePlane,solveTilts,validateVolumes,planeGeometry,junctions} from '../flatland_client/wall-planes.mjs';
 
-export function editInteriorWall(world,{wid,lineId,push=0,tilt=0,pivotZ=0}) {
+export function editInteriorWall(world,{wid,lineId,push=0,tilt=0,pivotZ=0,rotate=0,pivotX,pivotY}) {
   if(!world?.walls[wid] || world.walls[wid].line.id!==lineId)throw new Error('Select the wall again; its geometry has changed.');
-  if(![push,tilt,pivotZ].every(Number.isFinite) || Math.abs(tilt)>45 || Math.abs(push)>1000)throw new Error('Invalid wall adjustment.');
+  if(![push,tilt,pivotZ,rotate].every(Number.isFinite) || Math.abs(tilt)>45 || Math.abs(push)>1000 || Math.abs(rotate)>45 ||
+    (rotate && (![pivotX,pivotY].every(Number.isFinite) || push || tilt)))throw new Error('Invalid wall adjustment.');
   const candidate=decodeWorld(encodeWorld(world)),wall=candidate.walls[wid];
+  if(rotate) {
+    rotatePlane(candidate,wall.line,rotate*Math.PI/180,{x:pivotX,y:pivotY});
+    validateVolumes(candidate,world);commitGeometry(world,candidate);return;
+  }
   const plane=wallPlane(wall.line),angle=Math.atan(plane.k)+tilt*Math.PI/180;
   if(Math.abs(angle)>80*Math.PI/180)throw new Error('Walls must remain less than 80° from vertical.');
   const target=Math.tan(angle),shift=push-(target-plane.k)*pivotZ;

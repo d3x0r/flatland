@@ -32,29 +32,33 @@ try {
   assert.equal(hit.wall.id,3,'selected open portals can be grabbed without Alt');
   const drag=new WallDrag(hit,camera,{x:320,y:170},true);
   drag.move({x:320,y:168});assert.equal(drag.take(),null,'click jitter does not edit');
-  drag.move({x:320,y:130});let command=drag.take();
-  assert.equal(command.tilt,-6);assert.equal(command.push,0);
+  drag.move({x:360,y:130});let command=drag.take();
+  assert.equal(command.rotate,6);assert.equal(command.tilt,undefined);
   editInteriorWall(world,command);validateVolumes(world);
   const plane=wallPlane(world.walls[3].line);
-  assert.ok(Math.abs(plane.n.x*hit.x+plane.n.y*hit.y-plane.c-plane.k*hit.z)<1e-7,'grabbed world point remains on the tilted plane');
+  assert.ok(Math.abs(plane.n.x*hit.x+plane.n.y*hit.y-plane.c-plane.k*hit.z)<1e-7,'grabbed world point remains on the rotated plane');
+  assert.equal(plane.k,0,'horizontal rotation does not introduce lean');
   assert.equal(drag.take(),null,'a redraw does not resend movement');
-  drag.move({x:320,y:150});command=drag.take();assert.equal(command.tilt,3,'reversal is incremental');
+  drag.move({x:340,y:150});command=drag.take();assert.equal(command.rotate,-3,'reversal is incremental');
+  assert.equal(command.pivotX,hit.x);assert.equal(command.pivotY,hit.y);
+  drag.move({x:340,y:120});assert.equal(drag.take(),null,'vertical motion alone does not rotate');
   const opposite=new WallDrag(hit,{x:8,y:0,z:1.5,sectorId:1},{x:320,y:170});
   opposite.move({x:320,y:120});assert.ok(opposite.take().push>0,'away follows the side from which the wall is grabbed');
-  const enormous=new WallDrag(hit,camera,{x:0,y:0},true);enormous.move({x:0,y:-1000});
-  let total=0;while((command=enormous.take())){assert.ok(Math.abs(command.tilt)<=30);total+=command.tilt;}
-  assert.equal(total,-150,'large motion is preserved in bounded requests');
+  const enormous=new WallDrag(hit,camera,{x:0,y:0},true);enormous.move({x:1000,y:0});
+  let total=0;while((command=enormous.take())){assert.ok(Math.abs(command.rotate)<=30);total+=command.rotate;}
+  assert.equal(total,150,'large motion is preserved in bounded requests');
 
   const sent=[];
   const viewer=new PortalViewer({popups:{create:class{divContent=new Element('div');show(){}remove(){}}},
     parent:new Element('div'),getWorld:()=>world,send:msg=>sent.push(msg)});
   viewer.placing=false;viewer.camera=camera;viewer.selected={wid:3,lineId,pivotZ:1.5};viewer.selectedInfo();
   viewer.canvas.onpointerdown(event(320,170,{shiftKey:true}));
-  assert.equal(viewer.drag.wall.tilt,true);
-  viewer.canvas.onpointermove(event(320,140));
+  assert.equal(viewer.drag.wall.rotate,true);
+  viewer.canvas.onpointermove(event(350,140));
   assert.equal(sent.length,0,'pointer moves are batched until a frame or release');
-  viewer.canvas.onpointerup(event(320,130));
-  assert.equal(sent.length,1);assert.equal(sent[0].tilt,-6,'release includes the final pointer position');
+  viewer.updateWorld();assert.equal(viewer.drag.wall.rotate,true,'redraw retains rotation mode');
+  viewer.canvas.onpointerup(event(360,130));
+  assert.equal(sent.length,1);assert.equal(sent[0].rotate,6,'release includes the final pointer position');
   assert.equal(viewer.drag,null);assert.equal(frames.size,0,'release cancels queued flushes');
   assert.equal(viewer.yaw,0,'wall dragging cannot turn the camera');
   const count=sent.length;
@@ -88,5 +92,5 @@ try {
   viewer.followFloor.checked=false;const freeZ=viewer.camera.z;
   world.setSectorHeights(0,world.sectors[0].floorHeight+.1,3);viewer.updateWorld();assert.equal(viewer.camera.z,freeZ);
   viewer.dispose();assert.equal(window.handlers.blur,undefined);
-  log('Interior dragging passed: push/tilt, fixed grab point, portal selection, batching, reversal, release, cancel, redraws and camera isolation.');
+  log('Interior dragging passed: push/rotation, fixed grab point, portal selection, batching, reversal, release, cancel, redraws and camera isolation.');
 }finally{console.log=log;Object.assign(globalThis,previous);}

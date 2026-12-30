@@ -47,7 +47,7 @@ export class PortalViewer {
     this.showHandles=document.createElement('input');this.showHandles.type='checkbox';this.showHandles.checked=true;this.showHandles.onchange=()=>this.draw();
     edits.append(this.selection,label('Intersection handles',this.showHandles),label('Push',this.pushStep),...this.editButtons.slice(0,2),label('Tilt °',this.tiltStep),...this.editButtons.slice(2));content.append(edits);
     const help=document.createElement('div');help.style.cssText='margin-bottom:8px;width:min(960px,85vw,104vh);color:#afc6d0';
-    help.textContent='Select a wall, then drag its cyan edges or round corners. Corner and floor/ceiling-edge drags move horizontally, keeping the opposite height fixed. Shift-drag those handles raises/lowers this sector’s whole floor/ceiling. Upright edges move sideways/forward. Drag the wall face to push; Shift-drag its face to tilt. Right-drag looks.';content.append(help);
+    help.textContent='Select a wall, then drag its cyan edges or round corners. Corner and floor/ceiling-edge drags move horizontally, keeping the opposite height fixed. Shift-drag those handles raises/lowers this sector’s whole floor/ceiling. Upright edges move sideways/forward. Drag the wall face to push; Shift-drag its face left/right to rotate around the vertical axis through the grab. Right-drag looks.';content.append(help);
     this.canvas=document.createElement('canvas');this.canvas.width=640;this.canvas.height=400;this.canvas.tabIndex=0;
     this.canvas.setAttribute('aria-label','3D portal world view');
     this.canvas.style.cssText='display:block;width:min(960px,85vw,104vh);height:auto;touch-action:none;cursor:crosshair';

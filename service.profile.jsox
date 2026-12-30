@@ -1,0 +1,5 @@
+[ { key:"first", label:"First name", type:"text" }
+, { key:"phone", label:"Mobile phone", type:"phone" }
+, { key:"cards", label:"Casino card", type:"list", item:[
+      { key:"property", label:"Casino", type:"choice", options:[ { value:"south-point", label:"South Point" } ] }
+    , { key:"number", label:"Player number", type:"text" } ] } ]
